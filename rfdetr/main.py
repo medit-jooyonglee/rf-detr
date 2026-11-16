@@ -33,7 +33,10 @@ from typing import DefaultDict, List, Callable
 
 import numpy as np
 import torch
-from peft import LoraConfig, get_peft_model
+try:
+    from peft import LoraConfig, get_peft_model
+except ImportError:  # LoRA backbone fine-tuning is optional; exported-model inference never uses it.
+    LoraConfig = get_peft_model = None
 from torch.utils.data import DataLoader, DistributedSampler
 
 import rfdetr.util.misc as utils

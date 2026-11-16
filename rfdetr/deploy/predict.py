@@ -1325,7 +1325,8 @@ def predict_wrapper(img, model=None, drawing_mode='polygon',
                     roi_shrink_ratio=DEFAULT_TWO_PASS_SHRINK_RATIO,
                     min_scale_gain=DEFAULT_TWO_PASS_MIN_SCALE_GAIN,
                     pass2_confidence_threshold=DEFAULT_TWO_PASS_PASS2_CONFIDENCE_THRESHOLD,
-                    return_two_pass_info=False):
+                    return_two_pass_info=False,
+                    confidence_threshold=None):
     """Run one image while preserving the legacy two-value return by default.
 
     When ``return_instance_results`` is true, a third value is returned with
@@ -1424,6 +1425,7 @@ def predict_wrapper(img, model=None, drawing_mode='polygon',
             label_font_scale=label_font_scale,
             instance_results=instance_results,
             render=render,
+            **({} if confidence_threshold is None else dict(confidence_threshold=confidence_threshold)),
         )
 
     if return_instance_results:
