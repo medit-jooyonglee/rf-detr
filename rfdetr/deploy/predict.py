@@ -1301,7 +1301,8 @@ def two_pass_predict(img, model, drawing_mode='polygon',
     # box-restriction이 적용 안 돼 여전히 캔버스 전체 크기 배열을 스캔하므로 그 비용이 고스란히
     # 남는다 -- 실측 75ms, `rfdetr/deploy/profile_two_pass_stages.py`), 이미 그려진 crop 패치를
     # 원본 캔버스의 같은 위치에 그대로 붙여넣는다(픽셀 좌표계가 동일해 그대로 대입 가능).
-    raw_image = image_utils.to_magnitude_images(img)
+    # predict_wrapper/main 은 흑백(H,W) 이미지를 넘기는데 to_magnitude_images 는 채널 축(ndim>=3)이 필요하다.
+    raw_image = image_utils.to_magnitude_images(np.repeat(img[..., None], 3, axis=-1) if img.ndim == 2 else img)
     display_image = raw_image.copy()
     display_image[y0i:y1i, x0i:x1i] = color2_crop
     mask2 = np.zeros((h, w), dtype=mask2_crop.dtype)
