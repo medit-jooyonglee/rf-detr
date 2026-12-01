@@ -133,6 +133,10 @@ def train_one_epoch(
 
             with autocast(**get_autocast_args(args)):
                 outputs = model(new_samples, new_targets)
+                if criterion.weight_dict.get('loss_mask_refine_edge', 0.0) > 0:
+                    # texture edge-alignment loss needs the input image (same padded frame as target['masks'])
+                    for target, image in zip(new_targets, new_samples.tensors):
+                        target['image'] = image
                 loss_dict = criterion(outputs, new_targets)
                 weight_dict = criterion.weight_dict
                 losses = sum(
@@ -283,10 +287,18 @@ def evaluate(model, criterion, postprocess, data_loader, base_ds, device, args=N
             outputs = model(samples)
             
             if getattr(args, 'eval_save', False):
+                crop_preview = getattr(args, 'eval_xray_crop', False)
+                crop_modes = getattr(args, 'xray_crop_mode', None) or []
+                if isinstance(crop_modes, str):
+                    crop_modes = [crop_modes]
                 draw_preditions_boxes(
                     samples,
                     outputs,
                     save=True,
+                    save_dir=os.path.join(args.output_dir, 'eval', '_'.join(crop_modes))
+                    if crop_preview else 'results',
+                    with_source_concat=crop_preview,
+                    drawing_mode='polygon' if crop_preview else 'mask',
                     segmentation_mode=getattr(
                         args, 'segmentation_mode', 'full_image'
                     ),
@@ -429,10 +441,20 @@ def draw_preditions_boxes(
     fname='', origin_size=None,
     segmentation_mode='full_image',
     mask_probability_threshold=0.5,
+    overlap_probability_threshold=None,
     segmentation_crop_box_scale=1.15,
     with_source_concat=False,
     paste_masks_at_original_size=False,
     input_content_box=None,
+    drawing_mode='polygon',
+    polygon_thickness=None,
+    instance_results=None,
+    fdi_refinement=True,
+    draw_labels=True,
+    label_font_scale=None,
+    confidence_threshold=0.5,
+    render=True,
+    **kwargs
 ):
     """Draw predictions, optionally restoring the rendered output to its original size.
 
@@ -446,11 +468,77 @@ def draw_preditions_boxes(
         input_content_box: Optional valid-image region ``(x0, y0, x1, y1)`` in
             model-input pixels. Use this when the input was letterboxed so boxes,
             masks, and the rendered image are restored without including padding.
+        drawing_mode: ``'mask'`` blends the merged label map (overlapping pixels
+            go to the larger FDI label, so overlaps are hidden). ``'polygon'``
+            draws each instance mask's outer contour as a closed polyline in its
+            label color, so overlaps between neighboring teeth stay visible.
+            The returned label map (``mask_images``) is identical in both modes.
+        polygon_thickness: Contour thickness in pixels for ``'polygon'`` mode.
+            ``None`` scales with the render width (twice the rounded 1px per 1000px baseline).
+        instance_results: Optional list. When given, one dict per image is appended
+            with ``fdi`` (N,), ``scores`` (N,), ``boxes`` (N, 4) and ``masks``
+            (N, H, W) bool instance masks at render size, for per-tooth analysis.
+        fdi_refinement: After NMS, sort each arch (upper/lower) by box x-center and
+            reassign labels so they increase monotonically, maximizing the summed
+            log class probability. Removes duplicated/outlier FDI numbers; labels
+            already in a valid order are left untouched. Requires ``nms_refinement``.
+        draw_labels: Default True. Draws the FDI number above each box.
+        label_font_scale: ``cv2.putText`` fontScale for the FDI number. ``None``
+            auto-scales with the render width.
+        confidence_threshold: NMS 이전 post-NMS score 하한 (``pred_scores > confidence_threshold``
+            인 쿼리만 남긴다). 기본 0.5. 치아 32-class라 0.5가 과도하게 엄격할 수 있어 two-pass
+            2차 등에서 별도로 낮춰 평가해볼 수 있게 매개변수화함.
+        overlap_probability_threshold: ``None``(기본)이면 각 인스턴스 마스크를
+            ``mask_probability_threshold`` 하나로만 독립 이진화한다(기존 동작). 값을 주면
+            (``mask_probability_threshold``보다 커야 함) 두 치아 이상이 같은 픽셀을 차지하는
+            중첩 영역에서만 그 값을 넘는 인스턴스만 그 픽셀을 유지하고, 그렇지 않은 인스턴스는
+            해당 픽셀만 깎여나간다(비중첩 영역은 기존 임계값 그대로라 영향 없음).
+            ``rfdetr.models.segmentation_head.resolve_overlap_masks`` 참고.
+            ``segmentation_mode='crop_and_resize'``에서만 적용된다.
     """
+    if drawing_mode not in ('mask', 'polygon'):
+        raise ValueError(f"drawing_mode must be 'mask' or 'polygon', got {drawing_mode!r}")
+    padding_mask = getattr(new_samples, 'mask', None)
+    if padding_mask is not None and padding_mask.any():
+        # Boxes are normalized to each image, not to the padded batch canvas.
+        rendered, label_maps = [], []
+        for index, valid in enumerate(~padding_mask):
+            valid_h = int(valid.any(dim=1).sum().item())
+            valid_w = int(valid.any(dim=0).sum().item())
+            single_outputs = {
+                key: outputs[key][index:index + 1]
+                for key in ('pred_boxes', 'pred_logits', 'pred_masks') if key in outputs
+            }
+            if 'pred_masks' in single_outputs and segmentation_mode != 'crop_and_resize':
+                single_outputs['pred_masks'] = F.interpolate(
+                    single_outputs['pred_masks'], size=new_samples.tensors.shape[-2:],
+                    mode='bilinear', align_corners=False,
+                )[..., :valid_h, :valid_w]
+            images, masks = draw_preditions_boxes(
+                new_samples.tensors[index:index + 1, :, :valid_h, :valid_w],
+                single_outputs, save=save, save_dir=save_dir,
+                nms_refinement=nms_refinement, fname=fname, origin_size=origin_size,
+                segmentation_mode=segmentation_mode,
+                mask_probability_threshold=mask_probability_threshold,
+                overlap_probability_threshold=overlap_probability_threshold,
+                segmentation_crop_box_scale=segmentation_crop_box_scale,
+                with_source_concat=with_source_concat,
+                paste_masks_at_original_size=paste_masks_at_original_size,
+                input_content_box=input_content_box, drawing_mode=drawing_mode,
+                polygon_thickness=polygon_thickness, instance_results=instance_results,
+                fdi_refinement=fdi_refinement,
+                draw_labels=draw_labels, label_font_scale=label_font_scale,
+                confidence_threshold=confidence_threshold,
+                render=render,
+                **kwargs,
+            )
+            rendered.extend(images)
+            label_maps.extend(masks)
+        return rendered, label_maps
     from trainer import torch_utils
-    from rfdetr.datasets.teeth import draw_bboxes
-    from trainer import utils_numpy, image_utils, time_strftime, vtk_utils
+    from trainer import image_utils, vtk_utils
     from rfdetr.datasets.xraypanoramic import label_to_fdi
+    from rfdetr.datasets.visualize import render_detection, save_rendered_image
     import cv2
     from rfdetr.util import box_ops
     def denorm_boxes_to_xyxy(boxes, img_w, img_h):
@@ -524,7 +612,6 @@ def draw_preditions_boxes(
     pred_scores = np.max(probs, axis=-1)
     pred_label = np.argmax(probs, axis=-1)
 
-    confidence_threshold = 0.5
     selected_query_indices = None
     if nms_refinement:
         selected_query_indices = []
@@ -541,10 +628,20 @@ def draw_preditions_boxes(
             keep_indices = np.where(posit)[0][keep_indices]
             selected_query_indices.append(keep_indices)
             print(f'batch {ib}: nms {posit.sum()}--->{len(keep_indices)}')
+            keep_labels = pred_label[ib][keep_indices]
+            keep_scores = pred_scores[ib][keep_indices]
+            if fdi_refinement and len(keep_indices) > 0:
+                # 예외처리 필요: refine_fdi_labels는 영구치 32개(arch당 16개) 전제.
+                # 유치(deciduous teeth, 32개보다 훨씬 많은 라벨 공간) 지원 시에는
+                # 이 호출 전에 반드시 별도 분기/처리가 필요하다 (fdi_refinement.py 참고).
+                from rfdetr.util.fdi_refinement import refine_fdi_labels
+                keep_probs = probs[ib][keep_indices]
+                keep_labels = refine_fdi_labels(keep_labels, keep_probs, boxes[ib][keep_indices])
+                keep_scores = keep_probs[np.arange(len(keep_indices)), keep_labels]
             nms_bboxes.append(boxes[ib][keep_indices])
             nms_mask_bboxes.append(mask_boxes[ib][keep_indices])
-            nms_labels.append(pred_label[ib][keep_indices])
-            nms_scores.append(pred_scores[ib][keep_indices])
+            nms_labels.append(keep_labels)
+            nms_scores.append(keep_scores)
 
         pred_label = nms_labels
         pred_scores = nms_scores
@@ -561,12 +658,28 @@ def draw_preditions_boxes(
             mask_probability_threshold / (1.0 - mask_probability_threshold)
         )
         if segmentation_mode == 'crop_and_resize':
-            from rfdetr.models.segmentation_head import paste_masks_in_image
+            from rfdetr.models.segmentation_head import paste_masks_to_numpy, resolve_overlap_masks
+            mask_logit_threshold_hi = None
+            if overlap_probability_threshold is not None:
+                if not mask_probability_threshold < overlap_probability_threshold < 1.0:
+                    raise ValueError(
+                        "overlap_probability_threshold must be between "
+                        "mask_probability_threshold and 1.")
+                mask_logit_threshold_hi = math.log(
+                    overlap_probability_threshold / (1.0 - overlap_probability_threshold)
+                )
 
             # ROI masks are expensive to reconstruct at full image resolution.
             # Select positive, NMS-surviving queries before pasting so discarded
             # background/duplicate queries never allocate a full-image canvas.
             pred_masks_label = []
+            # Render-space bound of each instance's mask support (the same
+            # expand_normalized_boxes(..., segmentation_crop_box_scale) box
+            # paste_masks_in_image pasted into -- NOT `boxes` (the unscaled
+            # detection box), which is smaller and would clip the mask).
+            # render_detection uses this to restrict its label_image merge to
+            # each instance's own region instead of scanning the full canvas.
+            mask_boxes_render = []
             for batch_index in range(pred_masks.shape[0]):
                 batch_masks = pred_masks[batch_index]
                 if selected_query_indices is not None:
@@ -582,15 +695,27 @@ def draw_preditions_boxes(
                 if paste_masks_at_original_size and origin_size is not None:
                     paste_boxes = restore_boxes(paste_boxes)
                     paste_size = (render_height, render_width)
-                pasted_masks = paste_masks_in_image(
-                    batch_masks,
-                    torch.as_tensor(paste_boxes, device=pred_masks.device),
-                    paste_size,
-                )
-                pred_masks_label.append(
-                    torch_utils.to_numpy(pasted_masks > mask_logit_threshold)
-                )
+                    mask_boxes_render.append(paste_boxes)
+                else:
+                    mask_boxes_render.append(restore_boxes(mask_boxes[batch_index]))
+                # paste_masks_to_numpy (not paste_masks_in_image + a separate
+                # GPU->CPU transfer of the full canvas): transferring the
+                # full (K, image_h, image_w) canvas costs ~65-85ms for a
+                # 28-tooth 1468x2988 image, dominated by data volume, not
+                # compute, since each instance's real content is only its own
+                # small box (`rfdetr/deploy/profile_onepass_postprocess.py`).
+                # This transfers only the small per-instance crops and builds
+                # the full canvas on CPU after -- identical output, see
+                # `rfdetr/deploy/profile_paste_masks.py` for the correctness
+                # check against the old path.
+                boxes_t = torch.as_tensor(paste_boxes, device=pred_masks.device)
+                masks_lo = paste_masks_to_numpy(batch_masks, boxes_t, paste_size, mask_logit_threshold)
+                if mask_logit_threshold_hi is not None:
+                    masks_hi = paste_masks_to_numpy(batch_masks, boxes_t, paste_size, mask_logit_threshold_hi)
+                    masks_lo = resolve_overlap_masks(masks_lo, masks_hi)
+                pred_masks_label.append(masks_lo)
         else:
+            mask_boxes_render = None
             pred_masks = F.interpolate(
                 pred_masks,
                 size=inputs_arrays.shape[-2:],
@@ -607,6 +732,7 @@ def draw_preditions_boxes(
                 ]
     else:
         pred_masks_label = None
+        mask_boxes_render = None
 
     if isinstance(pred_label, list):
         label = []
@@ -650,7 +776,7 @@ def draw_preditions_boxes(
     res_images = []
     mask_images = []
     for i in range(num_batch):
-        
+
         image = image_utils.to_magnitude_images(images[i])
         if (
             input_content_box is not None
@@ -666,13 +792,7 @@ def draw_preditions_boxes(
                 (render_width, render_height),
                 interpolation=cv2.INTER_LINEAR,
             )
-        
-        # posit = np.logical_and(label[i] > 0, label[i] < num_classes)
-        # posit = pred_scores[i] > threshold
-        
-        # print("posit sum: ", np.sum(posit), '/', probs[i].shape[0])
-        
-        
+
         posit_boxes = boxes[i]
         posit_labels = label[i]
         boxes_xy = posit_boxes.copy()
@@ -681,60 +801,74 @@ def draw_preditions_boxes(
             or (render_height, render_width) != (height, width)
         ):
             boxes_xy = restore_boxes(boxes_xy)
-        # boxes_xy = 
-        
-        src_image = image.copy()
-        
-        # t_boxes_xy = torch_utils.data_convert(boxes_xy)
-        # iou, _ = box_ops.box_iou(t_boxes_xy, t_boxes_xy)
-        draw_bboxes(image, boxes_xy, colors=colors[posit_labels])
+        mask_boxes_xy = mask_boxes_render[i] if mask_boxes_render is not None else None
+
+        # 모델-입력 좌표의 instance mask를 render(원본) 크기로 복원 -- nearest-neighbor 복원은
+        # merge(label map) 후 리사이즈하거나 인스턴스별로 먼저 리사이즈한 뒤 merge하거나 픽셀 단위로
+        # 동일한 결과를 주므로, drawing_mode/instance_results 여부와 무관하게 항상 인스턴스별로 먼저
+        # 복원해 render_detection에 넘긴다 (mask/polygon 공통 입력 형태로 통일).
+        restored_instance_masks = None
         if pred_masks_label is not None and len(pred_masks_label) > 0:
             posit_masks = pred_masks_label[i]
-            if len(posit_masks) == 0:
-                label_image = np.zeros(posit_masks.shape[-2:], dtype=np.int64)
-            else:
-                label_image = posit_labels[:, None, None] * posit_masks
-                label_image = np.max(label_image, axis=0)
             mask_is_already_restored = (
                 segmentation_mode == 'crop_and_resize'
                 and paste_masks_at_original_size
                 and origin_size is not None
             )
-            if (
-                label_image.shape != (render_height, render_width)
+            needs_restore = (
+                posit_masks.shape[-2:] != (render_height, render_width)
                 or (input_content_box is not None and not mask_is_already_restored)
-            ):
+            )
+
+            def restore_to_render(mask_like):
+                if not needs_restore:
+                    return mask_like
                 if input_content_box is not None:
-                    label_image = label_image[
+                    mask_like = mask_like[
                         int(content_y0):int(content_y1),
                         int(content_x0):int(content_x1),
                     ]
-                restore_label_image = cv2.resize(
-                    label_image,
+                return cv2.resize(
+                    mask_like,
                     (render_width, render_height),
                     interpolation=cv2.INTER_NEAREST,
                 )
+
+            if len(posit_masks) > 0:
+                restored_instance_masks = np.stack([
+                    restore_to_render(np.ascontiguousarray(instance_mask, dtype=np.uint8))
+                    for instance_mask in posit_masks
+                ]).astype(bool)
             else:
-                restore_label_image = label_image
-            mask_images.append(restore_label_image)
-            color_label_image = colors[restore_label_image]
-            # image_utils.
-            image = utils_numpy.apply_blending_mask(image, color_label_image)
-            if with_source_concat:
-                image = np.concatenate([src_image, image], axis=1)
-                
+                restored_instance_masks = np.zeros((0, render_height, render_width), dtype=bool)
+
+            if instance_results is not None:
+                instance_results.append({
+                    'fdi': np.asarray(posit_labels),
+                    'scores': np.asarray(pred_scores[i]),
+                    'boxes': boxes_xy,
+                    'masks': restored_instance_masks,
+                })
+
+        if render:
+            image, label_image = render_detection(
+                image, boxes_xy, posit_labels, colors,
+                masks=restored_instance_masks,
+                mask_boxes_xy=mask_boxes_xy,
+                drawing_mode=drawing_mode,
+                polygon_thickness=polygon_thickness,
+                with_source_concat=with_source_concat,
+                draw_labels=draw_labels,
+                label_font_scale=label_font_scale,
+            )
+        else:
+            # render=False: callers that only need `instance_results` skip the (costly) overlay drawing.
+            # `image` stays the un-annotated source image, the label map is None.
+            label_image = None
+        if restored_instance_masks is not None:
+            mask_images.append(label_image)
         res_images.append(image)
 
-        if save:
-            # save_dir = 
-            save_dir = os.path.join(save_dir, time.strftime('%Y%m%d'))
-            if fname:
-                save_name = os.path.join(save_dir, fname)
-            else:
-                save_name = f'{save_dir}/bounding_draw_{time_strftime()}.png'            
-            os.makedirs(os.path.dirname(save_name), exist_ok=True)
-            
-            # cv2.imwrite(save_name, image.astype(np.uint8)[..., ::-1])
-            image_utils.cv2_imwrite(save_name, image.astype(np.uint8)[..., ::-1])
-            print("Saved image with bounding boxes to: ", save_name)
+        if save and render:
+            save_rendered_image(image, save_dir=save_dir, fname=fname)
     return res_images, mask_images

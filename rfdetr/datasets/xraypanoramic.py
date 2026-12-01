@@ -6,6 +6,7 @@ import json
 import os
 import cv2
 import numpy as np
+import torch
 from scipy.interpolate import RegularGridInterpolator
 # from shapely import transform
 from torch.utils.data.dataloader import DataLoader, Dataset
@@ -54,6 +55,7 @@ class XrayPnoramic(Dataset):
                  splits={},
                  path_lists=[],
                  target_mode: Literal['edge'] = 'edge',
+                 input_width: int = 640,
                  **kwargs):
         super(XrayPnoramic, self).__init__()
         
@@ -63,7 +65,10 @@ class XrayPnoramic(Dataset):
         self.splits = splits.get(name, (0, 1))
         
         
-        self.target_width = 640
+        # Backward-compatible name: input_width now means the maximum image
+        # side. The longer side is scaled to this value, then both axes are
+        # minimally padded to a stride multiple without changing aspect ratio.
+        self.target_size = input_width
         self.source_files = []
         self.gt_files = []
         self.deep_search_files(path_lists)
@@ -213,10 +218,12 @@ class XrayPnoramic(Dataset):
         
     def get_target_image_size(self, image_shape):
 
-        size =  get_target_image_size(image_shape, self.target_width)
+        size = get_target_image_size(image_shape, self.target_size)
         if self.stride > 1:
-            # assert self.stride in [2, 4, 8], 'only stride 2 or 4 is supported'
-            size = (size[0] // self.stride + 1) * self.stride, (size[1] // self.stride  + 1 )* self.stride
+            size = tuple(
+                max(self.stride, int(np.ceil(value / self.stride) * self.stride))
+                for value in size
+            )
         return size
     
 
@@ -260,17 +267,118 @@ class XrayPnoramic(Dataset):
             pass
         return target
     
-    def _read_coco_image(self, index, resizing=True):
-        src, target = self.coco_apis[index]
+    def _init_coco_cache(self, coco_cache):
+        """coco_cache: None(끔) | 'ram'(프로세스 메모리) | 디렉터리 경로(디스크, worker/run 간 공유).
+        폴리곤 -> 원본 해상도 마스크 래스터화(샘플 로딩 시간의 대부분) 결과만 저장하고 영상은 매번 디코딩한다."""
+        self.coco_cache = coco_cache or None
+        self._coco_cache_ram = {}
+        self._coco_cache_dir = None
+        if self.coco_cache and self.coco_cache != 'ram' and self.coco_directories:
+            import hashlib
+            parts = [(img_dir, ann, os.path.getsize(ann), int(os.path.getmtime(ann)))
+                     for img_dir, ann in self.coco_directories]
+            key = hashlib.md5(repr(parts).encode()).hexdigest()[:12]  # annotation 파일이 바뀌면 다른 폴더
+            self._coco_cache_dir = os.path.join(self.coco_cache, key)
+            os.makedirs(self._coco_cache_dir, exist_ok=True)
+            get_logger().info(f'coco mask cache dir: {self._coco_cache_dir}')
+
+    def _load_coco_sample(self, index):
+        """coco_apis[index]와 같은 (PIL image, target)을 돌려준다. coco_cache가 켜져 있으면 target은 캐시에서 복원."""
+        if not getattr(self, 'coco_cache', None):
+            return self.coco_apis[index]
+        packed = None
+        path = None
+        if self._coco_cache_dir is None:
+            packed = self._coco_cache_ram.get(index)
+        else:
+            path = os.path.join(self._coco_cache_dir, f'{index:06d}.npz')
+            if os.path.exists(path):
+                try:
+                    with np.load(path) as data:
+                        packed = {k: data[k] for k in data.files}
+                except Exception:
+                    packed = None  # 쓰는 중이거나 손상된 파일 -> 다시 만든다
+        if packed is None:
+            src, target = self.coco_apis[index]
+            packed = pack_coco_target(target)
+            if path is None:
+                self._coco_cache_ram[index] = packed
+            else:
+                tmp = f'{path}.{os.getpid()}.tmp.npz'
+                np.savez(tmp, **packed)
+                os.replace(tmp, path)
+            return src, target
+        src = self.coco_apis._load_image(self.coco_apis.ids[index])
+        return src, unpack_coco_target(packed)
+
+    def _read_coco_image(self, index, resizing=True, _retries_left=3):
+        # merge_coco_directories()에서 한 번 걸러내지만, 신규 데이터가 계속 추가되는 파이프라인 특성상
+        # (활발히 복사/변환 중인 파일을 워커가 때마침 읽는 경우 등) 런타임에도 드물게 읽기 실패가 날 수
+        # 있다. DataLoader worker 전체가 죽는 대신 경고만 남기고 다른 샘플로 대체한다.
+        try:
+            src, target = self._load_coco_sample(index)
+        except Exception as e:
+            if _retries_left <= 0:
+                raise
+            file_name = self.file_name(index)
+            get_logger().warning(
+                f'failed to read image at index {index} ({file_name}): {e!r}; '
+                f'substituting a random sample ({_retries_left} retries left)')
+            fallback_index = np.random.randint(len(self.coco_apis))
+            return self._read_coco_image(fallback_index, resizing=resizing, _retries_left=_retries_left - 1)
         src = np.array(src)
 
-        
+        # xray_crop_mode: 원본 해상도 마스크를 직접 crop (③ 자체 데이터, category id = universal 번호)
+        crop_plan = None
+        if resizing:
+            crop_plan = self._sample_crop_plan(
+                np.asarray(target['boxes'], dtype=np.float32).reshape(-1, 4),
+                np.asarray(target['labels']).reshape(-1),
+                src.shape[:2],
+                index=index,
+            )
+        if crop_plan is not None:
+            from rfdetr.datasets.xray_crop_aug import corner_mask
+            cx0, cy0, cx1, cy1 = [int(v) for v in crop_plan['box']]
+            keep = crop_plan['keep']
+            src = src[cy0:cy1, cx0:cx1].copy()
+            labels = np.asarray(target['labels']).reshape(-1)[keep]
+            iscrowd = np.asarray(target['iscrowd']).reshape(-1)[keep]
+            valid = None
+            if crop_plan['corner'] is not None:
+                valid = corner_mask(src.shape[0], src.shape[1], *crop_plan['corner'])
+                src = src * (valid[..., None] if src.ndim == 3 else valid)
+            if target.get('masks') is not None:
+                masks = np.asarray(target['masks'])[keep][:, cy0:cy1, cx0:cx1]
+                if valid is not None:
+                    masks = masks & valid.astype(bool)[None]
+                boxes, area = self._boxes_from_masks(masks)
+                visible = area >= 16
+                masks, boxes, area = masks[visible], boxes[visible], area[visible]
+                target = dict(target, masks=masks)
+            else:
+                boxes = np.asarray(target['boxes'], dtype=np.float32).reshape(-1, 4)[keep]
+                boxes = boxes - np.array([cx0, cy0, cx0, cy0], dtype=np.float32)
+                boxes[:, [0, 2]] = np.clip(boxes[:, [0, 2]], 0, src.shape[1])
+                boxes[:, [1, 3]] = np.clip(boxes[:, [1, 3]], 0, src.shape[0])
+                visible = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
+                boxes = boxes[visible]
+                area = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+            target = dict(target, boxes=boxes, labels=labels[visible], area=area, iscrowd=iscrowd[visible],
+                          orig_size=np.array(src.shape[:2]))
+
+        if self.name == 'train' and getattr(self, 'contrast_aug_cfg', None):
+            src = apply_contrast_aug(src, self.contrast_aug_cfg)
+
         # src = np.arr
         if resizing:
 
-                
+
             # self.resize_image_and_target(src, target)
             target_rsz_img = self.get_target_image_size(src.shape[:2])
+            if crop_plan is not None and crop_plan['target_hw'] is not None:
+                target_rsz_img = crop_plan['target_hw']
+            target_rsz_img = self._sample_letterbox_pad_size(*target_rsz_img)
             resizer = ResizeCocoSample(target_rsz_img)
             rsz_src, rsz_target = resizer(src, target)
             rsz_src = np.transpose(rsz_src, [2, 0, 1]) if rsz_src.ndim == 3 else rsz_src[None, ...]
@@ -401,6 +509,49 @@ def label_mapping(labels, num_classes:int):
         # return label2fdi[labels]
 
 
+# 신규 치근단(peri, 1104~) 방사선은 기존 pano/peri 학습 데이터보다 contrast(명암) 분포가 크게 달라
+# (표준편차가 훨씬 큼 -- 극단적으로 밝거나/어두운 픽셀 비중이 높음) 검출이 거의 안 되는 현상이 있었다
+# (outputs/peri_data_fusion/sample_renders 실험 참고). 원인 재현/완화를 위해 학습 시 CLAHE 강화판과
+# 밝기-대비 jitter, 원본을 적당한 분포로 섞어서 학습시킨다 (추론 시 CLAHE를 켜거나/안 켜거나 모두 어느 정도
+# 대응 가능하도록). 세 경우 중 하나를 매 샘플마다 뽑고 나머지 확률은 원본 그대로 사용한다.
+DEFAULT_CONTRAST_AUG_CFG = dict(
+    clahe_prob=0.35,
+    clahe_clip_limit=(1.2, 2.5),
+    clahe_tile_grid=8,
+    brightness_contrast_prob=0.25,
+    brightness_contrast_alpha=(0.7, 1.4),  # 대비(곱)
+    brightness_contrast_beta=(-30, 30),    # 밝기(더하기, 0-255 스케일)
+)
+
+
+def apply_clahe(gray_or_rgb, clip_limit=2.0, tile_grid=8):
+    """CLAHE를 grayscale(2D) 또는 RGB(3채널, R=G=B 가정)에 적용. 가볍고 빠름(단일 CLAHE 호출) --
+    predict.py의 추론 전처리 옵션과 학습 augmentation이 이 함수를 공유한다."""
+    is_rgb = gray_or_rgb.ndim == 3
+    gray = cv2.cvtColor(gray_or_rgb, cv2.COLOR_RGB2GRAY) if is_rgb else gray_or_rgb
+    clahe = cv2.createCLAHE(clipLimit=float(clip_limit), tileGridSize=(int(tile_grid), int(tile_grid)))
+    enhanced = clahe.apply(gray)
+    return cv2.cvtColor(enhanced, cv2.COLOR_GRAY2RGB) if is_rgb else enhanced
+
+
+def apply_contrast_aug(rgb, cfg=DEFAULT_CONTRAST_AUG_CFG, rng=np.random):
+    """학습 샘플 하나에 contrast augmentation 변형 중 하나를 확률대로 선택해 적용 (나머지 확률은 원본 그대로).
+    rgb: uint8 HWC(3채널, grayscale 소스를 반복한 것이어도 무방)."""
+    if not cfg:
+        return rgb
+    r = rng.uniform()
+    clahe_prob = cfg.get('clahe_prob', 0.0)
+    bc_prob = cfg.get('brightness_contrast_prob', 0.0)
+    if r < clahe_prob:
+        clip_limit = rng.uniform(*cfg.get('clahe_clip_limit', (2.0, 2.0)))
+        return apply_clahe(rgb, clip_limit=clip_limit, tile_grid=cfg.get('clahe_tile_grid', 8))
+    if r < clahe_prob + bc_prob:
+        alpha = rng.uniform(*cfg.get('brightness_contrast_alpha', (1.0, 1.0)))
+        beta = rng.uniform(*cfg.get('brightness_contrast_beta', (0.0, 0.0)))
+        return np.clip(rgb.astype(np.float32) * alpha + beta, 0, 255).astype(np.uint8)
+    return rgb
+
+
 def create_albu_transform(max_rotate_degree=8, **params):
     import albumentations as A
     from rfdetr.datasets.aug_albumentations import RandomCropWithRoundedBorder, MaskawareImageAug
@@ -436,6 +587,141 @@ def create_albu_transform(max_rotate_degree=8, **params):
         keypoint_params=A.KeypointParams(format='xy', remove_invisible=False)
     )
     
+_COCO_CACHE_TENSOR_KEYS = ('boxes', 'labels', 'image_id', 'area', 'iscrowd', 'orig_size', 'size')
+
+
+def pack_coco_target(target):
+    """ConvertCoco target(원본 해상도 [N,H,W] bool masks 포함)을 작은 numpy dict로 압축한다.
+    마스크는 인스턴스별 bbox ROI만 잘라 packbits로 저장 (pano 1장 ~93MB -> 수십 KB)."""
+    packed = {k: np.asarray(target[k]) for k in _COCO_CACHE_TENSOR_KEYS if k in target}
+    masks = target.get('masks')
+    if masks is None:
+        return packed
+    masks = np.asarray(masks).astype(bool)
+    rois = np.zeros((len(masks), 4), dtype=np.int32)  # y0, y1, x0, x1 (빈 마스크는 0,0,0,0)
+    bits = []
+    for i, mask in enumerate(masks):
+        ys = np.flatnonzero(mask.any(axis=1))
+        if not len(ys):
+            continue
+        xs = np.flatnonzero(mask[ys[0]:ys[-1] + 1].any(axis=0))
+        rois[i] = (ys[0], ys[-1] + 1, xs[0], xs[-1] + 1)
+        bits.append(np.packbits(mask[ys[0]:ys[-1] + 1, xs[0]:xs[-1] + 1], axis=None))
+    packed['mask_hw'] = np.asarray(masks.shape[-2:], dtype=np.int32)
+    packed['mask_rois'] = rois
+    packed['mask_bits'] = np.concatenate(bits) if bits else np.zeros((0,), dtype=np.uint8)
+    return packed
+
+
+def unpack_coco_target(packed):
+    """pack_coco_target의 역변환. ConvertCoco가 돌려주던 것과 같은 dtype/shape의 torch target을 새로 만든다."""
+    target = {k: torch.as_tensor(np.array(packed[k])) for k in _COCO_CACHE_TENSOR_KEYS if k in packed}
+    if 'mask_rois' in packed:
+        height, width = (int(v) for v in packed['mask_hw'])
+        rois, bits = packed['mask_rois'], packed['mask_bits']
+        masks = np.zeros((len(rois), height, width), dtype=bool)
+        offset = 0
+        for i, (y0, y1, x0, x1) in enumerate(rois):
+            count = int(y1 - y0) * int(x1 - x0)
+            if count == 0:
+                continue
+            nbytes = (count + 7) // 8
+            masks[i, y0:y1, x0:x1] = np.unpackbits(
+                bits[offset:offset + nbytes], count=count).reshape(y1 - y0, x1 - x0).astype(bool)
+            offset += nbytes
+        target['masks'] = torch.from_numpy(masks)
+    return target
+
+
+def merge_coco_directories(coco_directories, include_masks):
+    """Merge several (img_folder, annot_file) COCO sources into one CocoDetection,
+    so downstream positional indexing (coco_apis[i], coco_apis.ids) and attribute
+    access (coco_apis.coco.*) keep working unchanged regardless of source count.
+
+    Each source's file_name is rewritten to an absolute path before merging, so
+    the merged object's single `root` (torchvision keeps the first source's
+    img_folder) is never actually used to resolve paths -- os.path.join collapses
+    to the absolute path regardless of what `root` is. image/annotation ids are
+    offset per source to avoid collisions across sources' independently-numbered
+    jsons. Categories must line up with the first (primary) source's category ids;
+    annotations referencing an id outside that set are dropped, mirroring the
+    existing `_merge_own_coco_gt` convention elsewhere in this file.
+
+    Images whose file_name doesn't exist on disk (e.g. manually deleted after the
+    json was written) are dropped here too, together with their annotations, so
+    every downstream index (coco_apis[i], file_name(i), index_coco_id, ...) only
+    ever points at a real file instead of crashing deep inside a DataLoader worker.
+    """
+    sources = [
+        CocoDetection(img_folder, annot_file, None, include_masks)
+        for img_folder, annot_file in coco_directories
+    ]
+    for (img_folder, _), source in zip(coco_directories, sources):
+        for image_info in source.coco.dataset.get('images', []):
+            file_name = image_info.get('file_name')
+            if isinstance(file_name, str):
+                abs_path = os.path.normpath(os.path.join(img_folder, file_name.replace('\\', '/')))
+                image_info['file_name'] = abs_path.replace('\\', '/')
+        source.coco.createIndex()
+
+    primary = sources[0]
+    dataset = primary.coco.dataset
+    if len(sources) > 1:
+        category_ids = {cat['id'] for cat in dataset['categories']}
+        for source in sources[1:]:
+            next_image_id = max((img['id'] for img in dataset['images']), default=-1) + 1
+            next_ann_id = max((ann['id'] for ann in dataset['annotations']), default=0) + 1
+            skipped = 0
+            for i, old_id in enumerate(source.ids):
+                img = source.coco.imgs[old_id]
+                new_id = next_image_id + i
+                dataset['images'].append(dict(img, id=new_id))
+                for ann in source.coco.imgToAnns.get(old_id, []):
+                    if ann.get('iscrowd', 0) or ann['category_id'] not in category_ids:
+                        skipped += 1
+                        continue
+                    dataset['annotations'].append(dict(ann, id=next_ann_id, image_id=new_id))
+                    next_ann_id += 1
+            if skipped:
+                print(f'[merge_coco_directories] skipped {skipped} annotations '
+                      f'(iscrowd or category_id not in primary source) from a secondary coco_directories entry')
+        print(f'merged {len(coco_directories)} coco_directories: '
+              f'images={len(dataset["images"])}, annotations={len(dataset["annotations"])}')
+
+    missing = [img for img in dataset['images'] if not os.path.exists(img['file_name'])]
+    if missing:
+        missing_ids = {img['id'] for img in missing}
+        dataset['images'] = [img for img in dataset['images'] if img['id'] not in missing_ids]
+        dataset['annotations'] = [ann for ann in dataset['annotations'] if ann['image_id'] not in missing_ids]
+        print(f'[merge_coco_directories] dropped {len(missing)} images with missing files on disk '
+              f'(e.g. {missing[0]["file_name"]})')
+
+    # 신규 배치(예: cbct_ios_dcm_latest_1104) 변환/복사 도중 생긴 손상/0바이트 파일이나 잘못된
+    # width/height 메타데이터가 있어도 DataLoader worker가 죽지 않도록, merge 시점에 한 번만 걸러낸다
+    # (매 epoch I/O가 아니라 dataset 생성 시 1회라 비용이 작다).
+    def _is_bad_image(img):
+        if img.get('width', 0) <= 0 or img.get('height', 0) <= 0:
+            return True
+        try:
+            with Image.open(img['file_name']) as im:
+                im.verify()
+            return False
+        except Exception:
+            return True
+
+    corrupt = [img for img in dataset['images'] if _is_bad_image(img)]
+    if corrupt:
+        corrupt_ids = {img['id'] for img in corrupt}
+        dataset['images'] = [img for img in dataset['images'] if img['id'] not in corrupt_ids]
+        dataset['annotations'] = [ann for ann in dataset['annotations'] if ann['image_id'] not in corrupt_ids]
+        print(f'[merge_coco_directories] dropped {len(corrupt)} images that failed to open/verify or have '
+              f'invalid width/height (e.g. {corrupt[0]["file_name"]})')
+
+    primary.coco.createIndex()
+    primary.ids = list(sorted(primary.coco.imgs.keys()))
+    return primary
+
+
 class XrayPnoaramicInstance(XrayPnoramic):
     def __init__(self, 
                  
@@ -450,7 +736,43 @@ class XrayPnoaramicInstance(XrayPnoramic):
                  bg_crop_prob=0.15,
                  augment_en=True,
                  coco_directories: List[Tuple[str, str]]=None,
+                 xray_crop_mode: Union[None, str, List[str], Dict[str, float]] = None,
+                 xray_crop_prob: Union[float, List[float]] = 1.0,
+                 xray_crop_cfg: Optional[Dict] = None,
+                 eval_xray_crop: bool = False,
+                 eval_xray_crop_seed: int = 42,
+                 contrast_aug: Union[bool, Dict] = False,
+                 contrast_aug_cfg: Optional[Dict] = None,
+                 letterbox_pad_prob: float = 0.0,
+                 letterbox_pad_square_prob: float = 0.5,
+                 letterbox_pad_min_aspect: float = 1.0,
+                 coco_cache: Optional[str] = None,
                  **kwargs):
+        """
+        letterbox_pad_prob: (train 전용) 짧은 변을 zero padding으로 늘려 letterbox 캔버스를 키우는 augmentation 확률.
+            export 모델은 입력 크기가 고정이라 pano(가로형)와 peri(세로형/정사각)를 한 크기(예: 640x640)로
+            같이 받으면 pano는 위/아래, 세로형 peri는 좌/우에 큰 zero padding이 생긴다. 학습은 원래 긴 변 640 +
+            stride 64 올림만 해서 padding이 거의 없으므로, 이 분포 차이를 메우기 위해 확률적으로 padding을 넣는다.
+            내용물은 배포 letterbox(rfdetr/deploy/predict.py::resize_image)와 같게 가운데 정렬한다.
+        letterbox_pad_square_prob: padding이 적용될 때 정사각(긴 변 x 긴 변, 실제 export 형태)까지 늘릴 확률.
+            나머지는 현재 크기~정사각 사이 stride 64 배수 중 무작위.
+        xray_crop_mode: 학습 샘플 crop 방식 (기본 None: 비활성). eval_xray_crop=True면 검증에도 적용.
+            'periapical' : 치근단 방사선 모사 (이웃 치아 3~5개, 상악/하악/상하악 노출, 사선/둥근 모서리)
+            'teeth_roi'  : two-pass 2차 입력 (전체 치아 영역 + margin, 비관심 영역 제거)
+            여러 개 동시 사용: ['periapical', 'teeth_roi'], 'periapical,teeth_roi', {'periapical': 0.3, 'teeth_roi': 0.3}
+            상세 규칙/파라미터는 rfdetr/datasets/xray_crop_aug.py
+        xray_crop_prob: mode별 선택 확률. float면 모든 mode에 같은 값, list면 mode 순서대로.
+            샘플마다 mode 하나를 확률대로 고르고 나머지(1 - 합)는 전체 영상. 합이 1을 넘으면 비율로 정규화
+            (예: 두 mode 모두 1.0 -> 0.5 / 0.5, 전체 영상 0%. 두 mode 0.3 -> 0.3 / 0.3 / 전체 영상 0.4)
+        xray_crop_cfg: xray_crop_aug.DEFAULT_PERIAPICAL / DEFAULT_TEETH_ROI 덮어쓸 값.
+            {'periapical': {...}, 'teeth_roi': {...}} 로 mode별 지정 가능
+        contrast_aug: 학습 시 명암(contrast) augmentation 적용 여부 (기본 False). True면
+            DEFAULT_CONTRAST_AUG_CFG(또는 contrast_aug_cfg로 덮어쓴 값)를 사용해 샘플마다 CLAHE 강화판/
+            밝기-대비 jitter/원본 중 하나를 확률대로 적용. 신규 저해상도 치근단 데이터의 contrast 분포가
+            기존 데이터와 크게 달라 검출이 잘 안 되는 문제 완화용 (eval/val에는 적용하지 않음 -- 평가는
+            항상 원본 분포로 비교).
+        contrast_aug_cfg: DEFAULT_CONTRAST_AUG_CFG 덮어쓸 값.
+        """
 
         default_splits = {
             'train': (0, 0.85),
@@ -460,21 +782,10 @@ class XrayPnoaramicInstance(XrayPnoramic):
         }
         self.coco_directories = coco_directories
         if coco_directories is not None and len(coco_directories) > 0:
-            # TODO: complete merge of coco datasets
-            assert len(coco_directories) == 1, 'we only support one coco directory for now. '
-            coco_img_folder, coco_annot_file = coco_directories[0]
-            self.coco_apis = CocoDetection(coco_img_folder, coco_annot_file, None, include_masks)
-            
-            # \\ -> / handling...
-            coco = self.coco_apis.coco
-            for image_info in coco.dataset.get("images", []):
-                file_name = image_info.get("file_name")
-
-                if isinstance(file_name, str):
-                    image_info["file_name"] = file_name.replace("\\", "/")
-            coco.createIndex()
+            self.coco_apis = merge_coco_directories(coco_directories, include_masks)
         else:
             self.coco_apis = None
+        self._init_coco_cache(coco_cache)
         self.augment_en = augment_en
         path_lists = [img_folder] if isinstance(img_folder, str) else img_folder
         XrayPnoramic.__init__(self,
@@ -511,6 +822,102 @@ class XrayPnoaramicInstance(XrayPnoramic):
         
         self.albu_transform = create_albu_transform()
         # self.mapping[fdi_sort] = np.arange(1, 33)
+
+        from rfdetr.datasets.xray_crop_aug import normalize_crop_modes, split_crop_cfg
+        # {mode: 샘플당 선택 확률}. 비어 있으면 crop 비활성
+        self.xray_crop_modes = normalize_crop_modes(xray_crop_mode, xray_crop_prob)
+        self.xray_crop_cfg = split_crop_cfg(xray_crop_cfg, self.xray_crop_modes)
+        self.eval_xray_crop = eval_xray_crop
+        self.eval_xray_crop_seed = eval_xray_crop_seed
+        if self.xray_crop_modes and (name == 'train' or eval_xray_crop):
+            full_prob = max(0.0, 1.0 - sum(self.xray_crop_modes.values()))
+            logger.info(f'xray crop augmentation: probs={self.xray_crop_modes}, full_image={full_prob:.2f}, '
+                        f'cfg={self.xray_crop_cfg}')
+
+        self.letterbox_pad_prob = float(letterbox_pad_prob) if name == 'train' else 0.0
+        self.letterbox_pad_square_prob = float(letterbox_pad_square_prob)
+        # 긴 변/짧은 변이 이 값 이상인 입력(pano류)에만 패딩. 추론 pad_square(PAD_SQUARE_MIN_ASPECT)와 같은 기준으로 맞출 때 1.5.
+        self.letterbox_pad_min_aspect = float(letterbox_pad_min_aspect)
+        if self.letterbox_pad_prob > 0:
+            logger.info(f'letterbox pad augmentation: prob={self.letterbox_pad_prob}, '
+                        f'square_prob={self.letterbox_pad_square_prob}, min_aspect={self.letterbox_pad_min_aspect}')
+
+        # 명암(contrast) augmentation: train split에서만 적용 (eval/val은 항상 원본 분포로 평가)
+        self.contrast_aug_cfg = None
+        if contrast_aug and name == 'train':
+            self.contrast_aug_cfg = dict(DEFAULT_CONTRAST_AUG_CFG, **(contrast_aug_cfg or {}))
+            logger.info(f'contrast augmentation: cfg={self.contrast_aug_cfg}')
+
+    # peri(peri apical) 데이터셋은 이미 periapical 형태로 구성되어 있으므로, 파일명에
+    # 이 키워드가 들어가면 xray_crop_mode(periapical/teeth_roi) 재적용 대상에서 제외한다.
+    PERI_FILENAME_KEYWORDS = ('peri',)
+    # 1104~ 추가분부터는 치근단 방사선 파일명에 'peri' 키워드가 없다 (환자명_날짜.jpg). 대신 해상도가
+    # 작다(가로/세로 모두 1000px 이하) -- 이 규칙으로도 치근단으로 간주해 crop 재적용 대상에서 제외한다.
+    PERI_MAX_RESOLUTION = 1000
+
+    def _is_peri_filename(self, full_index):
+        filename = os.path.basename(self.file_name(full_index)).casefold()
+        return any(k.casefold() in filename for k in self.PERI_FILENAME_KEYWORDS)
+
+    @classmethod
+    def _is_small_resolution(cls, img_hw):
+        h, w = img_hw
+        return h <= cls.PERI_MAX_RESOLUTION and w <= cls.PERI_MAX_RESOLUTION
+
+    def _is_peri_sample(self, full_index, img_hw):
+        """파일명('peri' 키워드) 또는 해상도(<=1000x1000) 중 하나라도 해당하면 치근단 방사선으로 간주."""
+        return self._is_peri_filename(full_index) or self._is_small_resolution(img_hw)
+
+    def _sample_letterbox_pad_size(self, target_h, target_w, stride=64):
+        """letterbox_pad_prob 확률로 짧은 변을 stride 배수 단위로 늘린 (H, W)를 돌려준다 (긴 변은 그대로).
+        늘어난 영역은 호출부의 가운데 정렬 letterbox가 0으로 채운다. 가로형(pano)은 위/아래, 세로형은 좌/우."""
+        prob = getattr(self, 'letterbox_pad_prob', 0.0)
+        if prob <= 0 or target_h == target_w or np.random.uniform() >= prob:
+            return target_h, target_w
+        short, long_side = min(target_h, target_w), max(target_h, target_w)
+        if long_side / max(1, short) < getattr(self, 'letterbox_pad_min_aspect', 1.0):
+            return target_h, target_w
+        candidates = np.arange(short + stride, long_side + 1, stride)
+        if len(candidates) == 0:
+            return target_h, target_w
+        if np.random.uniform() < self.letterbox_pad_square_prob:
+            new_short = int(candidates[-1])
+        else:
+            new_short = int(np.random.choice(candidates))
+        return (new_short, target_w) if target_h < target_w else (target_h, new_short)
+
+    def _sample_crop_plan(self, boxes_xyxy, labels, img_hw, index=0, full_index=None):
+        """원본 해상도 기준 crop 계획 (xray_crop_aug.sample_crop). 비활성/전체 영상 선택/실패 시 None."""
+        if not self.xray_crop_modes or (self.name != 'train' and not self.eval_xray_crop) or len(boxes_xyxy) == 0:
+            return None
+        if self._is_peri_sample(index if full_index is None else full_index, img_hw):
+            return None
+        from rfdetr.datasets.xray_crop_aug import pick_crop_mode, sample_crop
+        # 검증에서는 GT 재빌드/worker/epoch와 무관하게 같은 이미지에 같은 crop 적용.
+        rng = np.random if self.name == 'train' else np.random.RandomState(
+            (self.eval_xray_crop_seed + index) % (2 ** 32)
+        )
+        mode = pick_crop_mode(self.xray_crop_modes, rng)
+        if mode is None:
+            return None
+        plan = sample_crop(mode, boxes_xyxy, labels, img_hw, rng, train=self.name == 'train',
+                           cfg=self.xray_crop_cfg[mode])
+        if plan is None or not plan['keep'].any():
+            return None
+        return plan
+
+    @staticmethod
+    def _boxes_from_masks(masks):
+        """[N, H, W] bool -> (xyxy [N, 4] float32, area [N])."""
+        boxes = np.zeros((len(masks), 4), dtype=np.float32)
+        area = masks.reshape(len(masks), -1).sum(axis=1) if len(masks) else np.zeros([0])
+        for i, m in enumerate(masks):
+            # np.nonzero(m)로 전체 좌표를 만드는 대신 행/열 투영만 본다 (결과 동일, 훨씬 빠름)
+            ys = np.flatnonzero(m.any(axis=1))
+            if len(ys):
+                xs = np.flatnonzero(m[ys[0]:ys[-1] + 1].any(axis=0))
+                boxes[i] = [xs[0], ys[0], xs[-1] + 1, ys[-1] + 1]
+        return boxes, area
 
     @staticmethod
     def _no_overlap(crop_box, bboxes_xyxy):
@@ -598,10 +1005,10 @@ class XrayPnoaramicInstance(XrayPnoramic):
             return self.source_files[index]
     
     def parse_item_coco(self, index, norm_bbox=True, box_format: Literal['xcycwh', 'xywh']='xcycwh', return_raw_annotation=False):
-        # 
+        #
         # self.coco_apis.coco.dataset.get('images')
 
-        
+        full_index = index
         if self.coco_apis is not None:
             if index < len(self.coco_apis):
                 return self._read_coco_image(index)
@@ -700,7 +1107,31 @@ class XrayPnoaramicInstance(XrayPnoramic):
         bboxes = np.array([obj['bbox'] for obj in annot_data], dtype=np.float32).reshape(-1, 4)
         # ()
         class_labels = np.array([int(obj['class_title']) for obj in annot_data], dtype=np.int64)
+
+        # xray_crop_mode (periapical / teeth_roi): 원본 해상도에서 crop 후 이하 기존 파이프라인 그대로.
+        # 라벨 매핑 전(universal 번호)이라 상악/하악 구분이 가능하다.
+        crop_plan = self._sample_crop_plan(bboxes, class_labels, src.shape[:2], index=index, full_index=full_index)
+        crop_valid = None  # PA 모서리 유효영역 (1: 영상, 0: 잘린 모서리)
+        if crop_plan is not None:
+            from rfdetr.datasets.xray_crop_aug import corner_mask
+            cx0, cy0, cx1, cy1 = [int(v) for v in crop_plan['box']]
+            keep = crop_plan['keep']
+            src = src[cy0:cy1, cx0:cx1].copy()
+            offset = np.array([cx0, cy0], dtype=np.float32)
+            bboxes = bboxes[keep] - np.tile(offset, 2)
+            class_labels = class_labels[keep]
+            annot_data = [
+                dict(annot, segmentation=(np.asarray(annot['segmentation'], dtype=np.float32) - offset).tolist())
+                for annot, k in zip(annot_data, keep) if k
+            ]
+            if crop_plan['corner'] is not None:
+                crop_valid = corner_mask(src.shape[0], src.shape[1], *crop_plan['corner'])
+                src = src * crop_valid
+
+        # annotation이 없는 이미지는 아래에서 랜덤 가짜 박스(class 0)를 만든다. 평가 GT json에는 넣으면 안 되므로 표시해 둔다.
+        is_dummy = False
         if bboxes.size == 0 and class_labels.size == 0:
+            is_dummy = True
             shape = np.array(src.shape[:2][::-1])
             num_gen = 3
             bmin = np.random.uniform(0, 0.8, size=(num_gen, 2))
@@ -738,12 +1169,37 @@ class XrayPnoaramicInstance(XrayPnoramic):
         # target = target[..., 0] if target.ndim == 3 else target # instance id만 남기기 (0: 배경)
         # 
         target_img_size = self.get_target_image_size(src.shape[:2])
-        cv_size = tuple(target_img_size[::-1])
-        src_rsz = cv2.resize(src, cv_size, interpolation=cv2.INTER_LINEAR)
+        if crop_plan is not None and crop_plan['target_hw'] is not None:
+            target_img_size = crop_plan['target_hw']  # PA: 긴 변 기준 크기 (가로형/세로형)
+        target_h, target_w = target_img_size
+        target_h, target_w = self._sample_letterbox_pad_size(target_h, target_w)
+        src_h, src_w = src.shape[:2]
+        scale = min(target_w / src_w, target_h / src_h)
+        resized_w = int(round(src_w * scale))
+        resized_h = int(round(src_h * scale))
+        offset_x = (target_w - resized_w) // 2
+        offset_y = (target_h - resized_h) // 2
+
+        resized_src = cv2.resize(src, (resized_w, resized_h), interpolation=cv2.INTER_LINEAR)
+        src_rsz = np.zeros((target_h, target_w), dtype=src.dtype)
+        src_rsz[offset_y:offset_y + resized_h, offset_x:offset_x + resized_w] = resized_src
         src_rsz = np.repeat(src_rsz[..., None], 3, axis=-1) if src_rsz.ndim == 2 else src_rsz
-        scale_wh = np.array(cv_size) / np.array(src.shape[::-1])
-        
-        rsz_bboxes = (bboxes.reshape([-1, 2]) * scale_wh).reshape(bboxes.shape)
+
+        scale_wh = np.array([scale, scale], dtype=np.float32)
+        offset_wh = np.array([offset_x, offset_y], dtype=np.float32)
+        if crop_valid is not None:
+            resized_valid = cv2.resize(
+                crop_valid, (resized_w, resized_h), interpolation=cv2.INTER_NEAREST
+            )
+            rsz_valid = np.zeros((target_h, target_w), dtype=crop_valid.dtype)
+            rsz_valid[offset_y:offset_y + resized_h, offset_x:offset_x + resized_w] = resized_valid
+        else:
+            rsz_valid = None
+
+        rsz_bboxes = (
+            bboxes.reshape([-1, 2]) * scale_wh + offset_wh
+        ).reshape(bboxes.shape)
+        cv_size = (target_w, target_h)
 
         # Clipping an annotation that lies completely outside the image can
         # collapse it to a zero-area box (for example y_min == y_max == 0).
@@ -771,7 +1227,10 @@ class XrayPnoaramicInstance(XrayPnoramic):
         # rsz_polygons = 
         if self.include_masks:
             polygons = [annot['segmentation'] for annot in annot_data]
-            rsz_polygons = [np.array(poly).reshape([-1, 2]) * scale_wh for poly in polygons]
+            rsz_polygons = [
+                np.array(poly).reshape([-1, 2]) * scale_wh + offset_wh
+                for poly in polygons
+            ]
             if rsz_polygons:
                 rsz_polygons = np.concatenate(rsz_polygons, axis=0)
             else:
@@ -785,16 +1244,20 @@ class XrayPnoaramicInstance(XrayPnoramic):
         # rsz_bboxes_labels = np.concatenate([rsz_bboxes, np.zeros([rsz_bboxes.shape[0], 1])], axis=-1)
         kept_bbox_indices = np.arange(rsz_bboxes.shape[0], dtype=np.int64)
         if self.name == 'train' and self.augment_en:
+            extra_targets = {} if rsz_valid is None else {'mask': rsz_valid}  # 회전 등 기하 변환을 모서리 마스크에도 적용
             transformed = self.albu_transform(
-                image=src_rsz, 
-                bboxes=rsz_bboxes, 
+                image=src_rsz,
+                bboxes=rsz_bboxes,
                 bbox_indices=kept_bbox_indices,
                 # class_labels=class_labels,
                 keypoints=rsz_polygons,
                 polygons_indices=polygons_indices,
+                **extra_targets,
             )
-            
+
             src_rsz = transformed['image']
+            if rsz_valid is not None:
+                rsz_valid = transformed['mask']
             rsz_bboxes = np.asarray(transformed['bboxes'], dtype=np.float32).reshape(-1, 4)
             kept_bbox_indices = np.asarray(
                 transformed['bbox_indices'], dtype=np.int64
@@ -882,6 +1345,16 @@ class XrayPnoaramicInstance(XrayPnoramic):
             else:
                 masks = np.zeros([bboxes.shape[0], *src_rsz.shape[:2]], dtype=np.bool_)
 
+            if crop_plan is not None and len(masks) == len(rsz_bboxes) and len(masks) > 0:
+                # crop 경계/PA 모서리에서 잘린 부분을 마스크에서 빼고, bbox를 보이는 마스크 기준으로 다시 계산
+                if rsz_valid is not None:
+                    masks &= rsz_valid.astype(bool)[None]
+                mask_boxes, mask_area = self._boxes_from_masks(masks)
+                visible = mask_area >= 16  # 거의 안 보이는 치아(가장자리 몇 px)는 제외
+                masks, rsz_bboxes = masks[visible], mask_boxes[visible]
+                bboxes, class_labels = bboxes[visible], class_labels[visible]
+                kept_bbox_indices = kept_bbox_indices[visible]
+                polygon_segmentation = [p for p, v in zip(polygon_segmentation, visible) if v]
 
             area = masks.reshape(masks.shape[0], -1).sum(axis=1) if masks.size > 0 else np.zeros([0])
         else:
@@ -928,7 +1401,15 @@ class XrayPnoaramicInstance(XrayPnoramic):
         )
         if self.include_masks:
             annot['masks'] = masks
-            
+        # coco json export(평가 GT)용: 리사이즈/증강 전 원본 좌표 polygon. 학습 경로에서는 __getitem__에서 pop 된다.
+        annot['is_dummy'] = is_dummy
+        if self.include_masks and not is_dummy:
+            annot['segmentation_orig'] = [
+                np.asarray(annot_data[i]['segmentation'], dtype=np.float64).ravel().tolist()
+                for i in kept_bbox_indices
+                if i < len(annot_data)
+            ]
+
         # src_rsz_permute = np.transpose(src_rsz, [2, 0, 1]).copy()
         # on color
         # src_rsz = (src_rsz / 255)[None].astype(np.float32)
@@ -942,91 +1423,134 @@ class XrayPnoaramicInstance(XrayPnoramic):
 
 
         
-    def coco_json_export(self, base_dir='', debug_break=-1):
-        
-        base_dir = base_dir.replace('\\', '/')
-        class_names = [
-            'gum', *[str(v) for v in fdi_sort], 'unknown'
+    def coco_json_export(self, base_dir: Union[str, List[str]] = '', debug_break=-1):
+        """평가용 GT coco json을 원본 이미지 좌표 기준으로 만든다.
 
-        ]
+        학습 로더(parse_item_coco)로 읽되, 학습용 resize 결과는 쓰지 않는다.
+        - images[].width/height : 원본 크기 (target['orig_size'])
+        - bbox / segmentation   : 원본 좌표 (target['boxes'] with norm_bbox=False, target['segmentation_orig'])
+        - area                  : 원본 polygon의 마스크 면적
+        - augmentation 끄고, 가짜 박스(is_dummy) 이미지는 annotation 없이 image만 넣는다.
+        - coco_apis(자체 구축 데이터 ③)는 train 전용이므로 넣지 않는다.
+
+        base_dir: file_name을 상대경로로 만들 기준 디렉토리. 데이터셋 폴더들의 상위가 다르면 list로 여러 개 넘긴다.
+        """
+        import pycocotools.mask as mask_util
+
+        base_dirs = [base_dir] if isinstance(base_dir, str) else list(base_dir)
+        base_dirs = [b.replace('\\', '/').rstrip('/') + '/' for b in base_dirs]
+
+        def to_relative(filename):
+            filename = os.path.normpath(filename).replace('\\', '/')
+            for b in base_dirs:
+                if filename.lower().startswith(b.lower()):
+                    return filename[len(b):]
+            raise AssertionError(f"Filename {filename} does not start with base_dir {base_dirs}")
+
+        class_names = ['gum', *[str(v) for v in fdi_sort], 'unknown']
         type_categories = [
-
+            {"id": i, "name": name, "supercategory": "tooth_type"}
+            for i, name in enumerate(class_names)
         ]
-        for i, name in enumerate(class_names):
-            type_categories.append({
-                "id": i,
-                "name": name,
-                'supercategory': 'tooth_type',
-            })
-        
-
         coco_json = {
             "images": [],
             "annotations": [],
             "categories": type_categories
         }
-        
-        
-        annotations = coco_json["annotations"]
         images = coco_json["images"]
-        annotation_id = 0
-        for i in tqdm.tqdm(range(len(self))):
-            try:
-                item = self.parse_item_coco(i, norm_bbox=False, box_format='xywh')
-            except ValueError as e:
-                
-                # print(f"Error processing index {i}: {e}")
-                continue
-            # filename = self.source_files[i]
-            filename = self.file_name(i)
-            assert filename.startswith(base_dir), f"Filename {filename} does not start with base_dir {base_dir}"
-            relative_filename = os.path.relpath(filename, base_dir)
-            # annotation_id = 1
-            image, target = item
-            # image is CHW; shape[1:] == (H, W)
-            height, width = image.shape[1:]
-            image_id = i
-            # for image_id, img in enumerate(custom_dataset, 1):?
-            images.append({
-                "id": image_id,
-                "file_name": relative_filename,
-                "width": width,
-                "height": height,
+        annotations = coco_json["annotations"]
 
-            })
-            keys = ['boxes', 'labels', 'area', 'is_crowd', 'segmentation']
-            bboxes, labels, areas, iscrowd, segmentation = [target.get(key, None) for key in keys]
-            # is_crowd & is_crowd comaptibie
-            # if iscrowd is None:
-            #     iscrowd = [False] * len(bboxes)
-            
+        # GT에는 augmentation(회전 등)이 들어가면 안 된다
+        prev_augment, self.augment_en = self.augment_en, False
+        prev_crop, self.xray_crop_modes = self.xray_crop_modes, {}  # GT는 항상 원본 전체 영상 기준
+        num_coco = len(self.coco_apis) if self.coco_apis is not None else 0
+        skipped = {"coco_apis_image": 0, "dummy_image": 0, "no_segmentation": 0, "empty_box": 0}
+        try:
+            for idx in tqdm.tqdm(range(len(self))):
+                if idx < num_coco:
+                    # ③ 자체 COCO 데이터는 평가 json에 넣지 않는다 (segmentation이 bool mask라 json 저장도 불가)
+                    skipped["coco_apis_image"] += 1
+                    continue
+                _, target = self.parse_item_coco(idx, norm_bbox=False, box_format='xywh')
 
-            for i, (box, label, area, crowd) in enumerate(zip(bboxes, labels, areas, iscrowd)):
-                
+                h, w = [int(v) for v in target['orig_size']]  # 원본 (H, W)
+                image_id = len(images)  # 0..N-1 연속 유지
+                images.append({
+                    "id": image_id,
+                    "file_name": to_relative(self.file_name(idx)),
+                    "width": w,
+                    "height": h,
+                })
 
-                i_annot = {
-                    "id": annotation_id,
-                    "image_id": image_id,
-                    "category_id": int(label),
-                    "bbox": box.tolist(),  # [x, y, width, height]
-                    "area": float(area),
-                    "iscrowd": int(crowd),
-                }
-                if len(segmentation) == len(bboxes):
-                    seg = segmentation[i]
-                    i_annot["segmentation"] = [seg]
-                
-                annotations.append(i_annot)
-                annotation_id += 1
-            if debug_break > 0 and debug_break > 20:
-                # logg
-                break
+                if target.get('is_dummy', False):
+                    skipped["dummy_image"] += 1
+                    continue
 
+                segs = target.get('segmentation_orig', None)
+                if segs is not None and len(segs) != len(target['boxes']):
+                    raise RuntimeError(f'segmentation/bbox count mismatch: {self.file_name(idx)}')
+
+                for k, (box, label) in enumerate(zip(target['boxes'], target['labels'])):
+                    x, y, bw, bh = [float(v) for v in box]
+                    # 원본 이미지 범위로 clip
+                    x0, y0 = max(x, 0.0), max(y, 0.0)
+                    x1, y1 = min(x + bw, float(w)), min(y + bh, float(h))
+                    if x1 <= x0 or y1 <= y0:
+                        skipped["empty_box"] += 1
+                        continue
+                    i_annot = {
+                        # annotation id는 1부터. pycocotools COCOeval은 매칭 결과를 GT id로 저장하고
+                        # 0을 "매칭 안 됨"으로 해석하므로, id 0인 GT에 매칭된 예측이 FP로 계산된다
+                        "id": len(annotations) + 1,
+                        "image_id": image_id,
+                        "category_id": int(label),
+                        "bbox": [x0, y0, x1 - x0, y1 - y0],  # [x, y, width, height]
+                        "area": (x1 - x0) * (y1 - y0),
+                        "iscrowd": 0,
+                    }
+                    if segs is not None:
+                        seg = segs[k]
+                        if len(seg) < 6:  # 점 3개 미만
+                            skipped["no_segmentation"] += 1
+                            continue
+                        rle = mask_util.merge(mask_util.frPyObjects([seg], h, w))
+                        mask_area = float(mask_util.area(rle))
+                        if mask_area <= 0:
+                            # 일직선/납작한 polygon (라벨 오류, 예: Kaggle 367.jpg 15번). IoU가 항상 0이라 제외
+                            skipped["no_segmentation"] += 1
+                            continue
+                        i_annot["segmentation"] = [seg]
+                        i_annot["area"] = mask_area
+                    annotations.append(i_annot)
+
+                if 0 < debug_break <= len(images):
+                    break
+        finally:
+            self.augment_en = prev_augment
+            self.xray_crop_modes = prev_crop
+
+        print(f"coco_json_export: images={len(images)}, annotations={len(annotations)}, skipped={skipped}")
         return coco_json
 
         
+    def _parse_item_coco_safe(self, index, max_retries=10):
+        """parse_item_coco wrapper that tolerates images listed in a coco json but
+        missing on disk (e.g. manually deleted). Logs a warning and retries with a
+        different random sample instead of crashing the whole training run."""
+        logger = get_logger()
+        for _ in range(max_retries):
+            try:
+                return self.parse_item_coco(index)
+            except (FileNotFoundError, OSError) as e:
+                logger.warning(f'[XrayPnoaramicInstance] skipping missing/unreadable image '
+                                f'(index={index}, file={self.file_name(index)}): {e}')
+                index = np.random.randint(0, len(self))
+        raise RuntimeError(f'failed to load a valid sample after {max_retries} retries')
+
     def __getitem__(self, index):
-        item = self.parse_item_coco(index)
+        item = self._parse_item_coco_safe(index)
+        for key in ('segmentation', 'segmentation_orig', 'is_dummy'):
+            item[1].pop(key, None)
         # img, target = torch_utils.data_convert(item, device='cpu')
         img, target = torch_utils.data_convert(item, device='cpu')
         if self._transforms is not None:
@@ -1070,29 +1594,112 @@ class XrayPnoaramicInstanceCoco(CocoDetection):
         )
         
         self.index_coco_id = []
+        if annot_file is None:
+            # 평가 json 없음: 빈 GT로 시작하고 val이면 아래에서 coco_directories GT를 합친다
+            own = self.base_datset.coco_apis
+            categories = copy.deepcopy(own.coco.dataset.get('categories', [])) if own is not None else []
+            self.coco.dataset = {'images': [], 'annotations': [], 'categories': categories}
+            self.coco.createIndex()
+            num_coco = len(own) if own is not None else 0
+            assert num_coco == len(self.base_datset), 'annot_file 없이 쓸 때는 coco_directories 데이터만 지원'
+            if num_coco > 0 and self.base_datset.name != 'train':
+                self.index_coco_id = self._merge_own_coco_gt(num_coco)
             
         # image id mapping    / rf-detr evaluatiopn. mapping....
-        if len(self.coco.imgs) > 0:
-            # assumption image id
-            meta = [self.coco.loadImgs(i)[0] for i in range(len(self.coco.imgs))]
+        if annot_file is not None and len(self.coco.imgs) > 0:
+            # image id 값을 직접 쓴다 (id가 0..N-1 연속이 아니어도 동작)
+            meta = self.coco.loadImgs(self.coco.getImgIds())
             img_id_mapping = {v['file_name'].replace('\\', '/').lower(): v['id'] for v in meta}
             image_files = list(img_id_mapping.keys())
-            
+
             # source_clean = [name.strip().replace('\\', '/').lower() for name in self.base_datset.source_files]
-            source_clean  = [self.base_datset.file_name(i).strip().replace('\\', '/').lower() for i in range(len(self.base_datset))]
-            
+            source_clean  = [os.path.normpath(self.base_datset.file_name(i).strip()).replace('\\', '/').lower() for i in range(len(self.base_datset))]
+
             matched_idx = []
             for abs_path in source_clean:
                 matched = -1
-                for idx, relat in enumerate(image_files):
-                    if abs_path.endswith(relat):
-                        matched = idx
-                        # matched_idx.append(idx)
+                for relat in image_files:
+                    if abs_path.endswith('/' + relat) or abs_path == relat:
+                        matched = img_id_mapping[relat]
                         break
                 matched_idx.append(matched)
-                    
-            assert len(matched_idx) == len(source_clean), 'some images are not matched'
+
+            # ③ 자체 coco 데이터는 평가 json에 없으므로 매칭 대상에서 제외
+            num_coco = len(self.base_datset.coco_apis) if self.base_datset.coco_apis is not None else 0
+            unmatched = [source_clean[i] for i in range(num_coco, len(source_clean)) if matched_idx[i] < 0]
+            assert not unmatched, f'{len(unmatched)} images are not found in annotation json {annot_file}. e.g. {unmatched[:3]}'
+            if num_coco > 0 and self.base_datset.name != 'train':
+                # ③ val split은 자체 annotations.json의 GT를 평가 json에 합친다
+                matched_idx[:num_coco] = self._merge_own_coco_gt(num_coco)
             self.index_coco_id = matched_idx
+
+        if (self.base_datset.name != 'train' and self.base_datset.eval_xray_crop
+                and self.base_datset.xray_crop_modes):
+            self._rebuild_crop_eval_coco()
+
+    def _merge_own_coco_gt(self, num_coco):
+        """③ 자체 coco(val)의 images/annotations를 평가 GT(self.coco)에 새 id로 추가하고, 데이터셋 앞쪽 num_coco개의 image id를 반환한다.
+
+        ③ annotations.json은 원본 좌표, category id = universal 번호라 평가 json(_v2)과 기준이 같다.
+        """
+        own = self.base_datset.coco_apis
+        dataset = self.coco.dataset
+        next_image_id = max([img['id'] for img in dataset['images']], default=-1) + 1
+        next_ann_id = max([ann['id'] for ann in dataset['annotations']], default=0) + 1  # 0은 COCOeval에서 "매칭 안 됨"
+        category_ids = {cat['id'] for cat in dataset['categories']}
+        image_ids = []
+        for i in range(num_coco):
+            src_id = own.ids[i]
+            img = own.coco.imgs[src_id]
+            new_id = next_image_id + i
+            dataset['images'].append(dict(id=new_id, file_name=img['file_name'].replace('\\', '/'),
+                                          width=img['width'], height=img['height']))
+            for ann in own.coco.imgToAnns.get(src_id, []):
+                if ann.get('iscrowd', 0) or ann['category_id'] not in category_ids:
+                    continue
+                dataset['annotations'].append(dict(ann, id=next_ann_id, image_id=new_id))
+                next_ann_id += 1
+            image_ids.append(new_id)
+        self.coco.createIndex()
+        print(f'merged own coco gt: images={num_coco}, total images={len(dataset["images"])}, '
+              f'annotations={len(dataset["annotations"])}')
+        return image_ids
+
+    def _rebuild_crop_eval_coco(self):
+        """원본 전체 영상 GT 대신 실제 검증 입력의 crop/mask를 평가 좌표로 변환한다."""
+        from pycocotools.coco import COCO
+        from pycocotools import mask as mask_util
+
+        cropped = COCO()
+        cropped.dataset = {
+            'images': [], 'annotations': [],
+            'categories': copy.deepcopy(self.coco.dataset['categories']),
+        }
+        for index in tqdm.tqdm(range(len(self)), desc='Building cropped validation GT'):
+            _, target = self.base_datset.parse_item_coco(index)
+            image_id = int(self.index_coco_id[index]) if self.index_coco_id else index
+            height, width = map(int, target['orig_size'])
+            cropped.dataset['images'].append(dict(id=image_id, height=height, width=width))
+            if target.get('is_dummy', False):
+                continue
+            boxes = np.asarray(target['boxes']).reshape(-1, 4).copy()
+            boxes[:, :2] -= boxes[:, 2:] / 2
+            boxes *= np.array([width, height, width, height])
+            for i, (box, label) in enumerate(zip(boxes, target['labels'])):
+                annotation = dict(
+                    id=len(cropped.dataset['annotations']) + 1,
+                    image_id=image_id, category_id=int(label),
+                    bbox=box.tolist(), area=float(box[2] * box[3]), iscrowd=0,
+                )
+                if self.include_masks:
+                    # 로더가 실제로 사용한 마스크에는 PA 모서리 제거도 반영되어 있다.
+                    mask = cv2.resize(target['masks'][i].astype(np.uint8),
+                                      (width, height), interpolation=cv2.INTER_NEAREST)
+                    rle = mask_util.encode(np.asfortranarray(mask))
+                    annotation.update(segmentation=rle, area=float(mask_util.area(rle)))
+                cropped.dataset['annotations'].append(annotation)
+        cropped.createIndex()
+        self.coco = cropped
 
             
                           
@@ -1105,7 +1712,8 @@ class XrayPnoaramicInstanceCoco(CocoDetection):
         item = self.base_datset.parse_item_coco(index)
         # img, target = torch_utils.data_convert(item, device='cpu')
         img, target = item
-        target.pop('segmentation', None)        
+        for key in ('segmentation', 'segmentation_orig', 'is_dummy'):
+            target.pop(key, None)
         if self.index_coco_id:
             target.update({'image_id': np.array(self.index_coco_id[index])})
         
@@ -1121,24 +1729,28 @@ class XrayPnoaramicInstanceCoco(CocoDetection):
     
     
     
-def get_target_image_size(image_shape, rererence_width:int = 640):
+def get_target_image_size(image_shape, rererence_width: int = 640):
+    """Scale the longer image side to the requested size, preserving ratio.
+
+    ``rererence_width`` is retained as a keyword for compatibility with older
+    callers; semantically it is now the maximum (long-side) image size.
+    Padding to a model stride is handled separately.
+    """
     ih, iw = image_shape[:2]
-    multiple = 16
-    
-    scale = rererence_width / iw
-    # else:
-        # scale = 
-    # ih = (ih * scale + multiple - 1) // multiple * multiple
-    ih = int(np.ceil(ih * scale / multiple) * multiple)
-    return (ih, rererence_width)
+    if ih <= 0 or iw <= 0 or rererence_width <= 0:
+        raise ValueError("image dimensions and input size must be positive")
+    scale = rererence_width / max(ih, iw)
+    return max(1, int(round(ih * scale))), max(1, int(round(iw * scale)))
         
 
 def get_size(image_shape, refenrece_width:int=640, stride:int=64):
 
     size =  get_target_image_size(image_shape, refenrece_width)
     if stride > 1:
-        # assert stride in [2, 4, 8], 'only stride 2 or 4 is supported'
-        size = (size[0] // stride + 1) * stride, (size[1] // stride  + 1 )* stride
+        size = tuple(
+            max(stride, int(np.ceil(value / stride) * stride))
+            for value in size
+        )
     return size
 
         
@@ -1228,48 +1840,150 @@ def main_xraypanoramic_instance():
         ])
         
         
-def test_build_coco_json():
-    
-        
-    # img_folder = 'E:/dataset/reverse_tomosynthesis/kaggle_xrays/xray_teeth_seg_kaggle/Teeth Segmentation JSON/d2'
-    base_dir = 'E:/dataset/reverse_tomosynthesis/kaggle_xrays'
-    # base_dir = 'E:\dataset\reverse_tomosynthesis\kaggle_xrays\cbct_ios_dcm'
-    # ann_file = ''
-    # dataset = XrayPnoaramicInstance(img_folder, '', None, True)
-    
-    num_classes = 33
-    include_masks = True
+def build_xray_coco_json(img_folder: Union[str, List[str]],
+                         base_dir: Union[str, List[str]],
+                         out_file: str,
+                         num_classes: int = 33,
+                         include_masks: bool = True,
+                         debug_break: int = -1):
+    """학습과 같은 데이터셋 로더(XrayPnoaramicInstance)로 평가용 GT coco json을 원본 좌표 기준으로 재빌드한다.
+
+    - img_folder: 학습에 쓰는 dataset_dir 그대로 (①kaggle d2, ②kaggle_2222). ③ coco_directories는 넣지 않는다.
+    - splits는 전체(0~1)로 만든다. train/val/test split은 로더가 file_name으로 매칭한다.
+    - 기존 json을 덮어쓰지 않도록 out_file이 이미 있으면 에러.
+    """
+    assert not os.path.exists(out_file), f'{out_file} already exists. use a new file name (e.g. *_v2.json)'
     dataset = XrayPnoaramicInstance(
-        img_folder= [
-            # 'E:/dataset/reverse_tomosynthesis/kaggle_xrays/xray_teeth_seg_kaggle/Teeth Segmentation JSON/d2',
-            # 'E:/dataset/reverse_tomosynthesis/kaggle_xrays/kaggle_2222',
-            # 'E:/dataset/reverse_tomosynthesis/kaggle_xrays/cbct_ios_dcm'
-            
-        ],
+        img_folder=img_folder,
         num_classes=num_classes,
-        # stride=4,
         include_masks=include_masks,
-        coco_directories=[
-            ('E:/dataset/reverse_tomosynthesis/kaggle_xrays/cbct_ios_dcm', 'E:/dataset/reverse_tomosynthesis/kaggle_xrays/cbct_ios_dcm/annotations.json')
-        ],
-        
+        coco_directories=None,          # ③ 제외
         name='train',
-        splits={
-            'train': (0, 1)
-        }
+        splits={'train': (0, 1)},       # 전체 이미지
+        augment_en=False,               # 증강 금지
     )
-    assert len(dataset) > 0
-    
-    # num_classes = 3
-    
-    res = dataset.coco_json_export(base_dir=base_dir)
-    
-    # print(res)
-    filename = f'xray_coco_{num_classes}.json'
-    with open(filename, 'w') as f:
+    assert len(dataset) > 0, f'no images found in {img_folder}'
+    res = dataset.coco_json_export(base_dir=base_dir, debug_break=debug_break)
+    os.makedirs(os.path.dirname(os.path.abspath(out_file)), exist_ok=True)
+    with open(out_file, 'w') as f:
         json.dump(res, f)
-        
-    print(f'coco json file saved to {filename}')
+    print(f'coco json file saved to {out_file}')
+    return out_file
+
+
+def visualize_xray_coco_json(json_path: str, base_dir: str, vis_dir: str, num_vis: int = 20, image_ids=None):
+    """json의 GT(polygon, bbox, category)를 원본 이미지 위에 그려서 저장한다.
+
+    json 좌표계가 원본 이미지와 맞는지 눈으로 확인하는 용도. polygon/bbox가 치아 위에 정확히 겹쳐야 정상.
+    - image_ids: 그릴 image id 목록. None이면 앞에서부터 num_vis장
+    - 저장: {vis_dir}/{image_id:06d}_{파일명}.jpg
+    """
+    from pycocotools.coco import COCO
+    colors_fdis = vtk_utils.get_teeth_color_table(normalize=False)
+
+    coco = COCO(json_path)
+    ids = list(image_ids) if image_ids is not None else coco.getImgIds()[:num_vis]
+    os.makedirs(vis_dir, exist_ok=True)
+    for image_id in tqdm.tqdm(ids, desc='visualize'):
+        info = coco.loadImgs([image_id])[0]
+        img = cv2_imread(os.path.join(base_dir, info['file_name']), flags=cv2.IMREAD_COLOR)
+        anns = coco.loadAnns(coco.getAnnIds(imgIds=[image_id]))
+        overlay = img.copy()
+        for a in anns:
+            color = tuple(int(c) for c in colors_fdis[label_to_fdi(int(a['category_id']), 33)][::-1])  # RGB -> BGR
+            for poly in a.get('segmentation', []):
+                pts = np.asarray(poly, dtype=np.float64).reshape(-1, 1, 2).astype(np.int32)
+                cv2.fillPoly(overlay, [pts], color)
+                cv2.polylines(img, [pts], True, color, 2)
+        img = cv2.addWeighted(overlay, 0.4, img, 0.6, 0)
+        for a in anns:
+            x, y, w, h = [int(round(v)) for v in a['bbox']]
+            cv2.rectangle(img, (x, y), (x + w, y + h), (0, 255, 255), 1)
+            cv2.putText(img, str(label_to_fdi(int(a['category_id']), 33)), (x, max(y - 4, 12)),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+        cv2.putText(img, f"id={image_id} {info['width']}x{info['height']} n={len(anns)}", (10, 30),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 0, 255), 2)
+        name = os.path.splitext(os.path.basename(info['file_name']))[0]
+        cv2_imwrite(os.path.join(vis_dir, f'{image_id:06d}_{name}.jpg'), img)
+    print(f'saved {len(ids)} visualizations to {vis_dir}')
+
+
+def verify_xray_coco_json(json_path: str, base_dir: str = None, check_image_size: bool = True,
+                          vis_dir: str = None, num_vis: int = 20):
+    """재빌드한 json 검증 (docs/troubleshoots/xray_coco_json_segm_eval.md 4.4).
+
+    1) images[].width/height == 실제 이미지 크기
+    2) polygon이 이미지 안에 있고, area/bbox_area 비율이 정상(약 0.6~0.8)인지
+    3) GT를 그대로 예측으로 넣은 self-eval에서 bbox/segm AP == 1.0
+    4) vis_dir를 주면 GT를 원본 이미지에 그린 결과를 num_vis장 저장 (base_dir 필요)
+    """
+    if vis_dir is not None:
+        assert base_dir is not None, 'base_dir is required to save visualizations'
+        visualize_xray_coco_json(json_path, base_dir, vis_dir, num_vis=num_vis)
+    from pycocotools.coco import COCO
+    from pycocotools.cocoeval import COCOeval
+
+    with open(json_path, 'r') as f:
+        d = json.load(f)
+    im = {i['id']: i for i in d['images']}
+    print(f"images: {len(d['images'])}, annotations: {len(d['annotations'])}")
+
+    if check_image_size and base_dir is not None:
+        bad = []
+        for i in tqdm.tqdm(d['images'], desc='image size check'):
+            with Image.open(os.path.join(base_dir, i['file_name'])) as img:
+                if img.size != (i['width'], i['height']):
+                    bad.append((i['file_name'], img.size, (i['width'], i['height'])))
+        print(f'size mismatch: {len(bad)} {bad[:3]}')
+
+    ratios, out_of_image = [], 0
+    for a in d['annotations']:
+        img = im[a['image_id']]
+        x, y, w, h = a['bbox']
+        if 'segmentation' in a:
+            s = np.array(a['segmentation'][0]).reshape(-1, 2)
+            if s[:, 0].max() > img['width'] + 1 or s[:, 1].max() > img['height'] + 1 or s.min() < -1:
+                out_of_image += 1
+        ratios.append(a['area'] / max(w * h, 1e-6))
+    print(f'polygon out of image: {out_of_image}')
+    print(f'area/bbox_area median: {np.median(ratios) if ratios else float("nan"):.3f} (0.6~0.8 정상, 기존 json은 약 0.1)')
+
+    gt = COCO(json_path)
+    stats = {}
+    for iou_type in ['bbox', 'segm']:
+        # loadRes는 bbox 키가 있으면 bbox 기준으로 처리하므로 iou_type별로 키를 나눠서 넣는다
+        drop = 'segmentation' if iou_type == 'bbox' else 'bbox'
+        dets = [{**{k: v for k, v in a.items() if k not in (drop, 'id', 'area')}, 'score': 1.0}
+                for a in gt.dataset['annotations'] if iou_type == 'bbox' or 'segmentation' in a]
+        if iou_type == 'segm':
+            # 예측 결과처럼 RLE로 넣는다 (CocoEvaluator와 동일, loadRes는 결과 segmentation을 RLE로 기대)
+            for det in dets:
+                rle = gt.annToRLE(det)
+                rle['counts'] = rle['counts'].decode('utf-8') if isinstance(rle['counts'], bytes) else rle['counts']
+                det['segmentation'] = rle
+        dt = gt.loadRes(dets)
+        ev = COCOeval(gt, dt, iou_type)
+        ev.evaluate(); ev.accumulate(); ev.summarize()
+        stats[iou_type] = ev.stats[0]
+    # AR@1(maxDets=1)은 같은 이미지에 같은 치아번호가 2개 이상인 경우(유치 매핑, 중복 라벨) 때문에 1.0보다 낮은 게 정상
+    print(f'self-eval AP: {stats} (둘 다 1.0 이어야 정상. 기존 json은 segm이 0)')
+    return stats
+
+
+def test_build_coco_json():
+    base_dir = 'E:/dataset/reverse_tomosynthesis/kaggle_xrays'
+    num_classes = 33
+    out_file = os.path.join(base_dir, f'xray_coco_{num_classes}_seg_v2.json')
+    build_xray_coco_json(
+        img_folder=[
+            'E:/dataset/reverse_tomosynthesis/kaggle_xrays/xray_teeth_seg_kaggle/Teeth Segmentation JSON/d2',
+            'E:/dataset/reverse_tomosynthesis/kaggle_xrays/kaggle_2222',
+        ],
+        base_dir=base_dir,
+        out_file=out_file,
+        num_classes=num_classes,
+    )
+    verify_xray_coco_json(out_file, base_dir=base_dir)
 
 
         
@@ -1297,6 +2011,9 @@ def test_load_coco_dataset():
     # xray_coco.json'
     
     annot_file = '/data1/jooyonglee/reverse_tomo/xray_panoramic/xray_coco_33_seg.json'
+    # annot_file = '/data1/jooyonglee/reverse_tomo/xray_panoramic/xray_coco_33_seg_v2.json'
+    
+    
     # annot_file = 'E:/dataset/reverse_tomosynthesis/kaggle_xrays/xray_teeth_seg_kaggle/xray_coco_33_seg.json'
     # annot_file = 'E:/dataset/reverse_tomosynthesis/kaggle_xrays/xray_coco_33_seg.json' 
     annot_file = None
@@ -1311,13 +2028,18 @@ def test_load_coco_dataset():
         # os.path.join(path, 'xray_coco.json'),
         # None,
         None,
+        xray_crop_mode=['periapical', 'teeth_roi'],  # None | 'periapical' | 'teeth_roi'
+        xray_crop_prob=1.0,
+        # xray_crop_mode
         include_masks=True,
+
         num_classes=32,
         name='train',
                 coco_directories=[
-            # ('E:/dataset/reverse_tomosynthesis/kaggle_xrays/cbct_ios_dcm', 'E:/dataset/reverse_tomosynthesis/kaggle_xrays/cbct_ios_dcm/annotations.json')
-            ('/data1/jooyonglee/reverse_tomo/xray_panoramic/cbct_ios_dcm/',
-             '/data1/jooyonglee/reverse_tomo/xray_panoramic/cbct_ios_dcm/annotations.json')
+            # ('E:/dataset/reverse_tomosynthesis/kaggle_xrays/cbct_ios_dcm', \
+                # 'E:/dataset/reverse_tomosynthesis/kaggle_xrays/cbct_ios_dcm/annotations.json')
+            # ('/data1/jooyonglee/reverse_tomo/xray_panoramic/cbct_ios_dcm/',
+            #  '/data1/jooyonglee/reverse_tomo/xray_panoramic/cbct_ios_dcm/annotations.json')
         ],
         # splits={
             # 'train': (0, 0.)
@@ -1387,7 +2109,9 @@ def test_load_coco_dataset():
                 drawing = utils_numpy.apply_blending_mask(drawing, target_fdi_color_image, alpha=0.5)
             
         os.makedirs(save_dir, exist_ok=True)
-        cv2.imwrite(f'{save_dir}/xray_{i}.png', drawing[..., ::-1])
+        save_name = f'{save_dir}/xray_{i}.png'
+        cv2.imwrite(save_name, drawing[..., ::-1])
+        logger.info(f"Saved visualization to: {save_name}")
         
             
         # print(f"Input shapes: {shape_stats['inputs']}")
@@ -1435,19 +2159,20 @@ def build(image_set, args, resolution):
     args_dict = copy.deepcopy(dict(args.__dict__))
     # args_dict = 
     annot_file = args_dict.pop('annot_file', '../../xray_coco.json')
-    if os.path.exists(annot_file):
+    if not annot_file:
+        # 평가 json 없이 coco 데이터(coco_directories)만 쓰는 경우 (예: natural 사진). val GT는 coco annotations.json에서 만든다
+        annot_file = None
+    elif os.path.exists(annot_file):
         pass
     else:
         annot_file = os.path.join(img_folder, annot_file)
         assert os.path.exists(annot_file), f'annotation file not found: {annot_file}'
     # annot_file = 
     # annot_file
-    if image_set == 'train':
-        # args_dict['augment_en'] = True
-        coco_directories = args_dict.pop('coco_directories', None)
-    else:
-        args_dict.pop('coco_directories', None)
-        coco_directories = None
+    # ③ 자체 coco 데이터: train / val 폴더가 나뉘어 있으면 split별로 지정 (coco_directories_val 없으면 val은 ①②만)
+    train_coco_directories = args_dict.pop('coco_directories', None)
+    val_coco_directories = args_dict.pop('coco_directories_val', None)
+    coco_directories = train_coco_directories if image_set == 'train' else val_coco_directories
         
 
     dataset = XrayPnoaramicInstanceCoco(

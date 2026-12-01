@@ -22,7 +22,12 @@ import torch.nn.functional as F
 from torch import nn
 
 from transformers import AutoModel, AutoProcessor, AutoModelForCausalLM, AutoConfig, AutoBackbone
-from peft import LoraConfig, get_peft_model, PeftModel
+try:
+    from peft import LoraConfig, get_peft_model, PeftModel
+except ImportError:  # LoRA backbone fine-tuning is optional; exported-model inference never uses it.
+    LoraConfig = get_peft_model = None
+    class PeftModel:  # never instantiated when peft is absent; keeps isinstance() checks below valid.
+        pass
 
 from rfdetr.util.misc import NestedTensor, is_main_process
 

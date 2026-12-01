@@ -41,6 +41,7 @@ from rfdetr.models.segmentation_head import (
     crop_instance_masks,
     crop_tensor_by_boxes,
     expand_normalized_boxes,
+    resample_crops_between_boxes,
     get_uncertain_point_coords_with_randomness,
     paste_masks_in_image,
     point_sample,
@@ -65,7 +66,9 @@ class LWDETR(nn.Module):
                  segmentation_crop_size=(128, 64),
                  coarse_hint_scale=0.35,
                  segmentation_crop_box_scale=1.15,
-                 coarse_hint_dropout=0.30):
+                 coarse_hint_dropout=0.30,
+                 crop_box_jitter_scale=(1.0, 1.0),
+                 crop_box_jitter_shift=0.0):
         """ Initializes the model.
         Parameters:
             backbone: torch module of the backbone to be used. See backbone.py
@@ -88,6 +91,14 @@ class LWDETR(nn.Module):
         self.coarse_hint_scale = float(coarse_hint_scale)
         self.segmentation_crop_box_scale = float(segmentation_crop_box_scale)
         self.coarse_hint_dropout = float(coarse_hint_dropout)
+        # (train only) refine head crop box jitter. Without it the head only ever sees crops framed exactly by
+        # the GT box (tooth = 1/segmentation_crop_box_scale of the crop) and learns to draw relative to the
+        # crop frame instead of the image; at inference the crop comes from a predicted box, so a slightly
+        # loose box becomes a proportionally larger mask (measured: rfdetr/scripts/crop_box_sensitivity.py).
+        self.crop_box_jitter_scale = tuple(float(v) for v in crop_box_jitter_scale)
+        self.crop_box_jitter_shift = float(crop_box_jitter_shift)
+        if len(self.crop_box_jitter_scale) != 2 or not 0.0 < self.crop_box_jitter_scale[0] <= self.crop_box_jitter_scale[1]:
+            raise ValueError("crop_box_jitter_scale must be (low, high) with 0 < low <= high.")
         if not 0.0 <= self.coarse_hint_dropout < 1.0:
             raise ValueError("coarse_hint_dropout must be in [0, 1).")
         if self.segmentation_crop_box_scale < 1.0:
@@ -180,9 +191,13 @@ class LWDETR(nn.Module):
                 image_boxes[None],
                 self.segmentation_crop_size,
             )[0]
+            # Coarse masks cover the padded batch; ROI boxes refer to the valid image.
             probability_crops = crop_instance_masks(
                 image_coarse_masks.detach().sigmoid(),
-                image_boxes,
+                image_boxes * image_boxes.new_tensor([
+                    image.shape[-1] / images.shape[-1], image.shape[-2] / images.shape[-2],
+                    image.shape[-1] / images.shape[-1], image.shape[-2] / images.shape[-2],
+                ]),
                 self.segmentation_crop_size,
             )[:, None]
             probability_crops = self._prepare_coarse_hint(probability_crops)
@@ -194,6 +209,16 @@ class LWDETR(nn.Module):
             logits_per_image.append(torch.cat(refined_chunks, dim=0))
         return torch.stack(logits_per_image)
 
+    @staticmethod
+    def _jitter_crop_boxes(boxes: torch.Tensor, scale_range=(1.0, 1.0), max_shift: float = 0.0) -> torch.Tensor:
+        """Randomly rescale (per axis) and shift normalized cxcywh GT boxes for the refine-head crops."""
+        low, high = scale_range
+        if low == 1.0 and high == 1.0 and max_shift == 0.0:
+            return boxes
+        scale = torch.empty_like(boxes[:, 2:]).uniform_(low, high)
+        shift = (torch.rand_like(boxes[:, :2]) * 2.0 - 1.0) * max_shift * boxes[:, 2:]
+        return torch.cat((boxes[:, :2] + shift, boxes[:, 2:] * scale), dim=-1)
+
     def _predict_target_crop_masks(
         self,
         images: torch.Tensor,
@@ -201,8 +226,16 @@ class LWDETR(nn.Module):
         predicted_boxes: torch.Tensor,
         predicted_logits: torch.Tensor,
         coarse_masks: torch.Tensor,
-    ) -> list[torch.Tensor]:
+        return_crop_boxes: bool = False,
+    ):
+        """Returns crop logits per image; with return_crop_boxes also the crop boxes per image. The crop boxes
+        (expanded, jittered in training when enabled) are what the loss must use to crop the targets so
+        prediction and target share one frame."""
         logits_per_image = []
+        crop_boxes_per_image = []
+        training = getattr(self, 'training', False)
+        jitter_scale = getattr(self, 'crop_box_jitter_scale', (1.0, 1.0)) if training else (1.0, 1.0)
+        jitter_shift = getattr(self, 'crop_box_jitter_shift', 0.0) if training else 0.0
         for image, target, image_boxes, image_logits, image_coarse_masks in zip(
             images, targets, predicted_boxes, predicted_logits, coarse_masks
         ):
@@ -213,6 +246,7 @@ class LWDETR(nn.Module):
                 logits_per_image.append(
                     image.new_empty((0, *self.segmentation_crop_size))
                 )
+                crop_boxes_per_image.append(boxes.new_empty((0, 4)))
                 continue
 
             with torch.no_grad():
@@ -224,15 +258,22 @@ class LWDETR(nn.Module):
                 selected_queries = (pairwise_iou + 0.25 * class_scores).argmax(dim=0)
 
             selected_coarse_masks = image_coarse_masks[selected_queries]
-            crop_boxes = expand_normalized_boxes(boxes, self.segmentation_crop_box_scale)
+            crop_boxes = expand_normalized_boxes(
+                LWDETR._jitter_crop_boxes(boxes, jitter_scale, jitter_shift), self.segmentation_crop_box_scale
+            )
+            crop_boxes_per_image.append(crop_boxes)
             image_crops = crop_tensor_by_boxes(
                 image[None],
                 crop_boxes[None],
                 self.segmentation_crop_size,
             )[0]
+            # Sample the same physical region as image_crops on the padded coarse map.
             probability_crops = crop_instance_masks(
                 selected_coarse_masks.detach().sigmoid(),
-                crop_boxes,
+                crop_boxes * crop_boxes.new_tensor([
+                    valid_w / images.shape[-1], valid_h / images.shape[-2],
+                    valid_w / images.shape[-1], valid_h / images.shape[-2],
+                ]),
                 self.segmentation_crop_size,
             )[:, None]
             probability_crops = self._prepare_coarse_hint(probability_crops)
@@ -240,6 +281,8 @@ class LWDETR(nn.Module):
             logits_per_image.append(
                 self.segmentation_refinement_head(refinement_input)
             )
+        if return_crop_boxes:
+            return logits_per_image, crop_boxes_per_image
         return logits_per_image
 
     def export(self):
@@ -314,9 +357,9 @@ class LWDETR(nn.Module):
                 if self.segmentation_mode == 'crop_and_resize':
                     if self.training and targets is not None:
                         out['pred_masks'] = coarse_masks
-                        out['pred_mask_crops'] = self._predict_target_crop_masks(
+                        out['pred_mask_crops'], out['pred_mask_crop_boxes'] = self._predict_target_crop_masks(
                             samples.tensors, targets, outputs_coord[-1],
-                            outputs_class[-1], coarse_masks,
+                            outputs_class[-1], coarse_masks, return_crop_boxes=True,
                         )
                     else:
                         out['pred_masks'] = self._predict_crop_masks(
@@ -637,12 +680,29 @@ class SetCriterion(nn.Module):
 
         crop_logits = []
         crop_targets = []
-        for logits, target in zip(logits_per_image, targets):
-            target_crop_boxes = expand_normalized_boxes(
-                target['boxes'], self.segmentation_crop_box_scale
-            )
+        crop_overlaps = []
+        crop_neighbors = []
+        crop_images = []
+        weight_dict = getattr(self, 'weight_dict', None) or {}
+        use_edge = weight_dict.get('loss_mask_refine_edge', 0.0) > 0 and all(
+            'image' in target for target in targets
+        )
+        use_pair = weight_dict.get('loss_mask_refine_pair', 0.0) > 0
+        pair_inputs = []
+        crop_boxes_per_image = outputs.get('pred_mask_crop_boxes')
+        for image_index, (logits, target) in enumerate(zip(logits_per_image, targets)):
+            if crop_boxes_per_image is not None:
+                # the frame the model actually cropped (GT box, expanded, possibly jittered)
+                target_crop_boxes = crop_boxes_per_image[image_index].detach()
+            else:
+                target_crop_boxes = expand_normalized_boxes(
+                    target['boxes'], self.segmentation_crop_box_scale
+                )
+            # collate_fn pads masks, but target boxes stay normalized to target['size'].
+            valid_h, valid_w = (target['size'] if 'size' in target else target['masks'].shape[-2:])
+            full_masks = target['masks'][..., :int(valid_h), :int(valid_w)].float()
             target_crops = crop_instance_masks(
-                target['masks'],
+                full_masks,
                 target_crop_boxes,
                 self.segmentation_crop_size,
             )
@@ -651,8 +711,39 @@ class SetCriterion(nn.Module):
                     f"Crop mask shape mismatch: {tuple(logits.shape)} != "
                     f"{tuple(target_crops.shape)}"
                 )
+            # Per-instance footprint that's also claimed by at least one sibling
+            # instance in the same image (teeth that genuinely touch/overlap),
+            # cropped with that instance's own box so it lines up with target_crops.
+            covered_by_others = (full_masks.sum(dim=0, keepdim=True) - full_masks) > 0.5
+            overlap_full = full_masks * covered_by_others
+            overlap_crops = crop_instance_masks(
+                overlap_full,
+                target_crop_boxes,
+                self.segmentation_crop_size,
+            )
+            # Pixels owned by a sibling GT tooth but NOT by this instance: predicting them
+            # is bleed into the neighbour's exclusive area (the counterpart of overlap_full).
+            neighbor_full = covered_by_others.float() * (1.0 - full_masks)
+            neighbor_crops = crop_instance_masks(
+                neighbor_full,
+                target_crop_boxes,
+                self.segmentation_crop_size,
+            )
+            if use_edge:
+                gray = target['image'].float().mean(dim=0)[
+                    :int(target['size'][0]), :int(target['size'][1])
+                ]
+                crop_images.append(crop_tensor_by_boxes(
+                    gray[None, None],
+                    target_crop_boxes[None].detach(),
+                    self.segmentation_crop_size,
+                )[0, :, 0])
+            if use_pair:
+                pair_inputs.append((logits, target_crops, target_crop_boxes))
             crop_logits.append(logits)
             crop_targets.append(target_crops)
+            crop_overlaps.append(overlap_crops)
+            crop_neighbors.append(neighbor_crops)
 
         if not crop_logits or sum(item.shape[0] for item in crop_logits) == 0:
             zero = outputs['pred_logits'].sum() * 0.0
@@ -661,10 +752,16 @@ class SetCriterion(nn.Module):
                 'loss_mask_refine_dice': zero,
                 'loss_mask_refine_boundary': zero,
                 'loss_mask_refine_outer': zero,
+                'loss_mask_refine_overlap': zero,
+                'loss_mask_refine_neighbor': zero,
+                'loss_mask_refine_edge': zero,
+                'loss_mask_refine_pair': zero,
             }
 
         src_masks = torch.cat(crop_logits, dim=0)
         target_masks = torch.cat(crop_targets, dim=0).to(src_masks.dtype)
+        overlap_masks = torch.cat(crop_overlaps, dim=0).to(src_masks.dtype)
+        neighbor_masks = (torch.cat(crop_neighbors, dim=0) > 0.5).to(src_masks.dtype)
         loss_mask_refine_ce = F.binary_cross_entropy_with_logits(
             src_masks, target_masks, reduction='none'
         ).mean(dim=(1, 2)).mean()
@@ -692,13 +789,141 @@ class SetCriterion(nn.Module):
             (boundary_bce * outer_ring).sum(dim=(1, 2))
             / outer_ring.sum(dim=(1, 2)).clamp_min(1.0)
         ).mean()
+        # Instances with no overlapping sibling contribute 0 here (numerator and
+        # clamped denominator both reflect an empty region), so this only pulls on
+        # genuinely touching/overlapping teeth instead of diluting into the mean
+        # over mostly-non-overlapping crops the way the plain ce/dice terms do.
+        loss_mask_refine_overlap = (
+            (boundary_bce * overlap_masks).sum(dim=(1, 2))
+            / overlap_masks.sum(dim=(1, 2)).clamp_min(1.0)
+        ).mean()
+
+        # Symmetric counterpart of the overlap term: BCE (target = 0) averaged over the
+        # neighbour-exclusive pixels of each crop. Instances with no neighbour in the crop give 0.
+        loss_mask_refine_neighbor = (
+            (boundary_bce * neighbor_masks).sum(dim=(1, 2))
+            / neighbor_masks.sum(dim=(1, 2)).clamp_min(1.0)
+        ).mean()
+
+        if use_edge:
+            loss_mask_refine_edge = self._edge_align_loss(
+                probabilities, torch.cat(crop_images, dim=0), target_4d
+            )
+        else:
+            loss_mask_refine_edge = src_masks.sum() * 0.0
+
+        if use_pair:
+            loss_mask_refine_pair = self._pair_excess_overlap_loss(pair_inputs).to(src_masks.dtype)
+        else:
+            loss_mask_refine_pair = src_masks.sum() * 0.0
 
         return {
             'loss_mask_refine_ce': loss_mask_refine_ce,
             'loss_mask_refine_dice': loss_mask_refine_dice,
             'loss_mask_refine_boundary': loss_mask_refine_boundary,
             'loss_mask_refine_outer': loss_mask_refine_outer,
+            'loss_mask_refine_overlap': loss_mask_refine_overlap,
+            'loss_mask_refine_neighbor': loss_mask_refine_neighbor,
+            'loss_mask_refine_edge': loss_mask_refine_edge,
+            'loss_mask_refine_pair': loss_mask_refine_pair,
         }
+
+    @staticmethod
+    def _pair_excess_overlap_loss(pair_inputs, min_area_px=64.0):
+        """Pairwise excess-overlap loss for crop masks.
+
+        For every ordered pair (i, j) of GT teeth in an image whose crop boxes intersect, tooth j's predicted
+        probability map is resampled into tooth i's crop frame and the *jointly predicted* area that is not a
+        GT overlap of the two teeth is measured:
+
+            excess(i, j) = sum_x  p_i(x) * p_j(x) * (1 - g_i(x) * g_j(x))
+            loss(i, j)   = excess(i, j) / min(area(g_i), area(g_j))        (areas in i's crop pixels)
+
+        i.e. the over-detected overlap as a fraction of the smaller tooth -- the quantity the overlap
+        evaluation reports (pred overlap outside GT overlap). Unlike the per-pixel BCE re-weightings
+        (outer / neighbor) this cannot shrink a mask on its own: a pixel claimed by only one tooth has zero
+        loss and zero gradient, and a genuine GT overlap (sources labelled with overlapping teeth) is not
+        penalised. Both teeth receive gradient on the shared pixels; the plain BCE/dice terms decide which
+        one keeps them.
+
+        pair_inputs: list of (logits [N, H, W], target_crops [N, H, W], crop_boxes [N, 4] normalized cxcywh).
+        Returns the mean over all neighbouring ordered pairs in the batch (0 if there is none).
+        """
+        ratios = []
+        reference = None
+        for logits, target_crops, boxes in pair_inputs:
+            reference = logits
+            if logits.shape[0] < 2:
+                continue
+            boxes = boxes.detach().float()
+            half = boxes[:, 2:] * 0.5
+            lo, hi = boxes[:, :2] - half, boxes[:, :2] + half
+            inter = (torch.minimum(hi[:, None], hi[None]) - torch.maximum(lo[:, None], lo[None])).clamp_min(0.0)
+            neighbours = (inter[..., 0] > 0) & (inter[..., 1] > 0)
+            neighbours.fill_diagonal_(False)
+            i_idx, j_idx = neighbours.nonzero(as_tuple=True)
+            if i_idx.numel() == 0:
+                continue
+            probabilities = logits.float().sigmoid()
+            gt = target_crops.detach().float()
+            p_j = resample_crops_between_boxes(probabilities[j_idx], boxes[j_idx], boxes[i_idx])
+            g_j = resample_crops_between_boxes(gt[j_idx], boxes[j_idx], boxes[i_idx])
+            not_gt_overlap = 1.0 - (gt[i_idx] * g_j).clamp(0.0, 1.0)
+            excess = (probabilities[i_idx] * p_j * not_gt_overlap).sum(dim=(1, 2))
+            # crop pixel area is proportional to the (expanded) box area: express both GT areas in i's pixels
+            pixel_area = (boxes[:, 2] * boxes[:, 3]).clamp_min(1e-12)
+            area_px = gt.sum(dim=(1, 2))
+            area_j_in_i = area_px[j_idx] * pixel_area[j_idx] / pixel_area[i_idx]
+            denominator = torch.minimum(area_px[i_idx], area_j_in_i).clamp_min(min_area_px)
+            ratios.append(excess / denominator)
+        if not ratios:
+            return reference.sum() * 0.0 if reference is not None else torch.zeros(())
+        return torch.cat(ratios).mean()
+
+    @staticmethod
+    def _edge_align_loss(probabilities, image_crops, target_4d, alpha=4.0, band_kernel=7):
+        """Image-texture edge alignment for crop masks.
+
+        Inside a band around the GT boundary, the predicted mask edge (|grad p|) should lie on
+        image intensity edges (|grad I|). The loss is the |grad p|-weighted average of
+        exp(-alpha * normalised |grad I|): ~0 when the predicted edge sits on a real edge,
+        ~1 when it cuts through flat texture (e.g. the interior of a neighbouring tooth).
+        Being a ratio it is invariant to how sharp the predicted edge is, so it neither
+        rewards blurring nor shrinking -- it only moves the edge. GT still decides which
+        edge (the band); the image decides where exactly within it.
+        """
+        dtype = probabilities.dtype
+        sobel_x = torch.tensor(
+            [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]],
+            device=probabilities.device, dtype=torch.float32,
+        ) / 8.0
+        kernel = torch.stack([sobel_x, sobel_x.t()])[:, None]
+
+        def grad_mag(x):
+            x = F.pad(x[:, None].float(), (1, 1, 1, 1), mode='replicate')
+            g = F.conv2d(x, kernel)
+            return torch.sqrt(g.pow(2).sum(dim=1) + 1e-12)
+
+        with torch.no_grad():
+            # light blur first: trabecular bone / sensor noise would otherwise count as edges
+            image = F.avg_pool2d(
+                F.pad(image_crops[:, None].float(), (1, 1, 1, 1), mode='replicate'), 3, 1
+            )[:, 0]
+            image_grad = grad_mag(image)
+            # per-crop contrast normalisation (exposure differs a lot between sources)
+            scale = torch.quantile(image_grad.flatten(1), 0.9, dim=1).clamp_min(1e-4)
+            image_edge = (image_grad / scale[:, None, None]).clamp(0.0, 1.0)
+            flatness = torch.exp(-alpha * image_edge)
+            pad = band_kernel // 2
+            target = target_4d.float()
+            band = (
+                F.max_pool2d(target, band_kernel, 1, pad)
+                + F.max_pool2d(-target, band_kernel, 1, pad)
+            ).clamp(0, 1)[:, 0]
+        pred_edge = grad_mag(probabilities) * band
+        per_instance = (pred_edge * flatness).sum(dim=(1, 2)) / pred_edge.sum(dim=(1, 2)).clamp_min(1e-6)
+        valid = (band.sum(dim=(1, 2)) > 0).float()
+        return ((per_instance * valid).sum() / valid.sum().clamp_min(1.0)).to(dtype)
 
     def loss_masks(self, outputs, targets, indices, num_boxes):
         """Compute BCE-with-logits and Dice losses for segmentation masks on matched pairs.
@@ -1136,6 +1361,8 @@ def build_model(args):
     coarse_hint_scale = getattr(args, 'coarse_hint_scale', 0.35)
     segmentation_crop_box_scale = getattr(args, 'segmentation_crop_box_scale', 1.15)
     coarse_hint_dropout = getattr(args, 'coarse_hint_dropout', 0.30)
+    crop_box_jitter_scale = tuple(getattr(args, 'crop_box_jitter_scale', (1.0, 1.0)))
+    crop_box_jitter_shift = getattr(args, 'crop_box_jitter_shift', 0.0)
     if not args.segmentation_head:
         segmentation_head = None
         segmentation_refinement_head = None
@@ -1158,6 +1385,8 @@ def build_model(args):
         segmentation_refinement_head,
         segmentation_crop_box_scale=segmentation_crop_box_scale,
         coarse_hint_dropout=coarse_hint_dropout,
+        crop_box_jitter_scale=crop_box_jitter_scale,
+        crop_box_jitter_shift=crop_box_jitter_shift,
         coarse_hint_scale=coarse_hint_scale,
         num_classes=num_classes,
         num_queries=args.num_queries,
@@ -1203,6 +1432,18 @@ def build_criterion_and_postprocessors(args):
         )
         weight_dict['loss_mask_refine_outer'] = getattr(
             args, 'refine_outer_boundary_loss_coef', 4.0
+        )
+        weight_dict['loss_mask_refine_overlap'] = getattr(
+            args, 'overlap_loss_coef', 4.0
+        )
+        weight_dict['loss_mask_refine_neighbor'] = getattr(
+            args, 'neighbor_loss_coef', 0.0
+        )
+        weight_dict['loss_mask_refine_edge'] = getattr(
+            args, 'edge_align_loss_coef', 0.0
+        )
+        weight_dict['loss_mask_refine_pair'] = getattr(
+            args, 'pair_overlap_loss_coef', 0.0
         )
 
     losses = ['labels', 'boxes', 'cardinality']

@@ -33,7 +33,10 @@ from typing import DefaultDict, List, Callable
 
 import numpy as np
 import torch
-from peft import LoraConfig, get_peft_model
+try:
+    from peft import LoraConfig, get_peft_model
+except ImportError:  # LoRA backbone fine-tuning is optional; exported-model inference never uses it.
+    LoraConfig = get_peft_model = None
 from torch.utils.data import DataLoader, DistributedSampler
 
 import rfdetr.util.misc as utils
@@ -74,6 +77,15 @@ def download_pretrain_weights(pretrain_weights: str, redownload=False):
                 HOSTED_MODELS[pretrain_weights],
                 pretrain_weights,
             )
+
+def _seed_dataloader_worker(worker_id):
+    """DataLoader worker별 numpy/random 시드. torch는 worker마다 자동으로 다른 시드를 받지만 numpy/random은
+    fork 시점 상태를 그대로 복사하므로, 이게 없으면 모든 worker가 같은 augmentation 난수를 낸다."""
+    import random
+    seed = torch.initial_seed() % (2 ** 32)
+    np.random.seed(seed)
+    random.seed(seed)
+
 
 class Model:
     def __init__(self, **kwargs):
@@ -206,6 +218,12 @@ class Model:
             model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[args.gpu], find_unused_parameters=True)
             model_without_ddp = model.module
 
+        if getattr(args, 'train_only', None) == 'refine_head':
+            # 검출기(backbone/transformer/class·bbox head/coarse mask head)는 그대로 두고 crop refine head만 학습.
+            # refine head 입력(coarse mask, box)은 detach되어 있어 검출 결과(박스/FDI)는 pretrain 가중치와 동일하게 유지된다.
+            for name, parameter in model_without_ddp.named_parameters():
+                parameter.requires_grad_(name.startswith('segmentation_refinement_head'))
+            print('[info] train_only=refine_head: detector frozen')
         n_parameters = sum(p.numel() for p in model.parameters() if p.requires_grad)
         print('number of params:', n_parameters)
         param_dicts = get_param_dict(args, model_without_ddp)
@@ -267,6 +285,7 @@ class Model:
                 collate_fn=utils.collate_fn,
                 num_workers=args.num_workers,
                 sampler=sampler,
+                worker_init_fn=_seed_dataloader_worker,
             )
         else:
             batch_sampler_train = torch.utils.data.BatchSampler(
@@ -275,7 +294,8 @@ class Model:
                 dataset_train, 
                 batch_sampler=batch_sampler_train,
                 collate_fn=utils.collate_fn, 
-                num_workers=args.num_workers
+                num_workers=args.num_workers,
+                worker_init_fn=_seed_dataloader_worker,
             )
         
         data_loader_val = DataLoader(dataset_val, args.batch_size, sampler=sampler_val,
