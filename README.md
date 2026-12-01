@@ -301,9 +301,19 @@ xray 데이터셋
     * tiny 버전 추가 - dinov2_windowed_tiny 
 * 학습 환경 수정
 
-* pretrained-weights
-  * xray-panoramic-teeth-seg
-     * outputs\pretrained\segmentation\xray_teeth_seg\bounding_bbox_regularization
+* pretrained-weights (`outputs/pretrained`는 git submodule, 실제 weight는 git-lfs로 관리 — [medit-AI/pretrained_models](https://github.com/medit-AI/pretrained_models))
+  * xray-panoramic-teeth-seg (`outputs/pretrained/segmentation/xray_teeth_seg/`)
+
+    | 모델 | 경로 | 상태 | 비고 |
+    |---|---|---|---|
+    | **peri_data_fusion_1130_E1_pair15** | `peri_data_fusion_1130_E1_pair15/checkpoint_best_ema.pth` | **최신 추천 (2026-12-01 등재)** | baseline(1106_ce)에서 refine head만 재학습, 치아 중첩 과검출 감소. FDI/검출기는 baseline과 완전 동일(frozen). 상세: [docs/eval_20261130.md](docs/eval_20261130.md) |
+    | peri_data_fusion_1106_ce | `peri_data_fusion_1106_ce/checkpoint_best_ema.pth` | baseline (배포 1차 버전) | pano/peri 치아 분할 + FDI, two-pass 배포 경로(`predict_wrapper`) 기준 모델. TSD/dentex 미학습 |
+    | export/peri_data_fusion_1106_ce | `export/peri_data_fusion_1106_ce/pano_peri_1106_ce/{pano,peri}_model_libtorch.pt` | baseline의 libtorch export | C++ `kernel` 배포용 |
+    | panoramic_overlapfix | `panoramic_overlapfix/checkpoint_best_total.pth` | 구버전 | 커밋 로그 기준 "치아 panoramic 검출 모듈, reverse-tomo에 탑재한 버전" — 이번 E1 계열과는 별개의 과거 overlap 개선 시도 |
+    | bounding_bbox_regularization | `bounding_bbox_regularization/checkpoint.pth` | 구버전 | 바운딩박스 정규화 실험 버전 (가장 오래됨) |
+
+    새 배포 모델을 추가할 때는 `outputs/pretrained` 서브모듈에 `checkpoint_best_ema.pth` + `config/*.yaml`을 같은 구조로 커밋하고, 위 표와
+    부모 레포의 서브모듈 포인터를 같이 갱신한다.
 
 
 

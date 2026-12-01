@@ -99,6 +99,38 @@ def crop_tensor_by_boxes(
     return crops.reshape(batch_size, num_boxes, channels, crop_h, crop_w)
 
 
+def resample_crops_between_boxes(
+    crops: torch.Tensor,
+    src_boxes: torch.Tensor,
+    dst_boxes: torch.Tensor,
+) -> torch.Tensor:
+    """Resample M crop maps from their own box frame into another box's crop frame.
+
+    ``crops[m]`` is an (H, W) map covering ``src_boxes[m]`` (normalized cxcywh, the same convention as
+    ``_crop_grid``: pixel centres at (i + 0.5) / size, align_corners=False). The result is that map seen on
+    the crop grid of ``dst_boxes[m]``; locations outside the source box are 0 -- a crop-head prediction
+    does not exist outside its own (expanded) box. Differentiable w.r.t. ``crops``.
+    """
+    if crops.ndim != 3 or src_boxes.shape != dst_boxes.shape or src_boxes.shape[0] != crops.shape[0]:
+        raise ValueError("Expected crops [M,H,W] and boxes [M,4] for both source and destination.")
+    if crops.shape[0] == 0:
+        return crops
+    crops = crops.float()
+    src_boxes = src_boxes.detach().float().clamp(0.0, 1.0)
+    dst_boxes = dst_boxes.detach().float()
+    # destination crop pixel centres in image-normalized (x, y) in [0, 1]
+    image_xy = _crop_grid(dst_boxes, tuple(crops.shape[-2:])).add(1.0).mul(0.5)
+    cx, cy, bw, bh = src_boxes.unbind(-1)
+    bw = bw.clamp_min(1e-6)
+    bh = bh.clamp_min(1e-6)
+    u = (image_xy[..., 0] - (cx - 0.5 * bw)[:, None, None]) / bw[:, None, None]
+    v = (image_xy[..., 1] - (cy - 0.5 * bh)[:, None, None]) / bh[:, None, None]
+    grid = torch.stack((u, v), dim=-1).mul(2.0).sub(1.0)
+    return F.grid_sample(
+        crops[:, None], grid, mode='bilinear', padding_mode='zeros', align_corners=False
+    )[:, 0]
+
+
 def crop_instance_masks(
     masks: torch.Tensor,
     boxes: torch.Tensor,
@@ -143,6 +175,22 @@ def paste_masks_in_image(
         )[0, 0]
         pasted[index, y0:y1, x0:x1] = resized
     return pasted
+
+
+def resolve_overlap_masks(masks_low: np.ndarray, masks_high: np.ndarray) -> np.ndarray:
+    """Shrink masks back only where they compete for the same pixel.
+
+    ``masks_low``/``masks_high`` are the same ``(K, H, W)`` instance stack
+    binarized at a lenient and a stricter probability threshold. A pixel kept
+    at the lenient threshold by two or more instances (``overlap``) is kept
+    for an instance only if that instance also clears the stricter threshold
+    there; a pixel claimed by just one instance is left untouched regardless
+    of its probability, so non-overlap regions never regress.
+    """
+    if masks_low.shape[0] == 0:
+        return masks_low
+    overlap = masks_low.sum(axis=0) >= 2
+    return masks_low & (~overlap[None] | masks_high)
 
 
 def paste_masks_to_numpy(

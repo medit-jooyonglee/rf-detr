@@ -189,3 +189,9 @@ train_test.py
 events.out.tfevents*
 *.csv
 *.yaml
+*.npz
+
+# docs 캡처 이미지는 예외 (평가 결과 스크린샷 등)
+!docs/assets/eval_run/
+!docs/assets/eval_run/**
+*.pt

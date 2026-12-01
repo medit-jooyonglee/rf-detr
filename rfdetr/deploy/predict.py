@@ -50,6 +50,15 @@ DEFAULT_TWO_PASS_SHRINK_RATIO = 0.85
 # scale_gain 최솟값이 1.315/1.518, cbct_peri/seoul_peri는 중앙값이 1.227/1.213 -- 1.3을 기준으로
 # 두면 거의 모든 pano는 통과하고 대부분의 peri는 자동으로 one-pass로 떨어진다.
 DEFAULT_TWO_PASS_MIN_SCALE_GAIN = 1.3
+# 1차 검출 치아 1개 면적(mask px) / 원본 전체 면적의 영상별 중앙값이 이 값 이상이면 peri로 보고 2차 생략.
+# scale_gain만으로는 치아가 적고 한쪽에 몰린 peri(crop이 세로형이 되어 gain이 커짐)를 못 거른다
+# (valid peri 127장 중 34~37장이 2차 진입, FDI 정확도 ~95% -> ~55%). 실측
+# (rfdetr/scripts/tooth_area_ratio_stats.py, 2026-11-30): GT train+valid pano p99 1.16% / peri p1 4.03%,
+# pred(1차) valid pano max 1.18% / peri min 3.0% -- 사이값 2%.
+DEFAULT_TWO_PASS_MAX_TOOTH_AREA_RATIO = 0.02
+# pad_square(상/하 패딩)를 적용할 최소 가로세로 비율(긴 변/짧은 변). 실측(train+valid 2,279장, 2026-11-30):
+# pano 최소 1.77 (TSD 1.80, cbct 2.10, dentex/seoul ~2.0~2.2), peri 최대 1.40.
+PAD_SQUARE_MIN_ASPECT = 1.5
 # 2차(crop 후 재추론) confidence threshold. 1차/one-pass와 같은 score 공간이라도 crop으로
 # 전체 이미지 context(치아 전체 배치/위아래 기준점)가 사라지면서 confidence 캘리브레이션이
 # 달라져 1차의 0.5를 그대로 쓰면 멀쩡히 맞춘 치아가 threshold에 걸려 사라진다 (image_4 사례:
@@ -132,13 +141,20 @@ def get_image_size(shape, stride=64):
     return size
 
 
-def resize_image(image, stride=64, target_width=640, resize_hw=None):
-    """Letterbox an image, optionally to an exact export size in (H, W)."""
+def resize_image(image, stride=64, target_width=640, resize_hw=None, pad_square=False):
+    """Letterbox an image, optionally to an exact export size in (H, W).
+
+    pad_square: 가변 크기 경로에서 캔버스를 긴 변 x 긴 변(W=H)으로 만든다. 내용물 스케일은 그대로이고
+    짧은 변 쪽만 0으로 패딩된다 (pano는 상/하 패딩). 긴 변/짧은 변 비율이 PAD_SQUARE_MIN_ASPECT 이상인
+    입력(pano류)에만 적용하고 peri류는 그대로 둔다."""
     if resize_hw is None:
         size = get_target_image_size(
             image.shape[:2], rererence_width=target_width
         )
         target_h, target_w = get_image_size(size, stride=stride)
+        src_long, src_short = max(image.shape[:2]), max(1, min(image.shape[:2]))
+        if pad_square and src_long / src_short >= PAD_SQUARE_MIN_ASPECT:
+            target_h = target_w = max(target_h, target_w)
     else:
         if len(resize_hw) != 2:
             raise ValueError("resize_hw must contain exactly (height, width).")
@@ -555,6 +571,7 @@ def main(*,
          roi_shrink_ratio=DEFAULT_TWO_PASS_SHRINK_RATIO,
          min_scale_gain=DEFAULT_TWO_PASS_MIN_SCALE_GAIN,
          pass2_confidence_threshold=DEFAULT_TWO_PASS_PASS2_CONFIDENCE_THRESHOLD,
+         max_tooth_area_ratio=DEFAULT_TWO_PASS_MAX_TOOTH_AREA_RATIO,
          **kwargs):
     """used_export: pretrain_weights를 export된 libtorch(.pt) 모델로 보고 추론 (고정 입력 크기 letterbox)."""
     # FIXME: save_path
@@ -736,6 +753,7 @@ def main(*,
                     segmentation_crop_box_scale=1.15, with_source_concat=with_source_concat,
                     roi_margin=roi_margin, roi_shrink_ratio=roi_shrink_ratio,
                     min_scale_gain=min_scale_gain,
+                    max_tooth_area_ratio=max_tooth_area_ratio,
                     pass2_confidence_threshold=pass2_confidence_threshold,
                     convert_options=convert_options,
                     polygon_thickness=polygon_thickness,
@@ -1125,10 +1143,11 @@ def inference_libtorch_model_main():
 
 def _predict_single_pass(img, model, convert_options, drawing_mode='polygon',
                           mask_probability_threshold=MASK_PROBABILITY_THRESHOLD,
+                          overlap_probability_threshold=None,
                           segmentation_crop_box_scale=1.15, with_source_concat=False,
                           fdi_refinement=True, resize_hw=None, confidence_threshold=0.5,
                           render=True, polygon_thickness=None, draw_labels=True,
-                          label_font_scale=None):
+                          label_font_scale=None, pad_square=False):
     """img(전체 또는 crop) 1회 추론 + draw_preditions_boxes. img 자신의 해상도를 기준으로
     (color_image, mask_image, instance_result)를 반환한다 (batch 차원은 이미 벗겨져 있음).
     two_pass_predict()의 1차/2차 호출과 predict_wrapper()의 one-pass 경로가 공유한다.
@@ -1144,7 +1163,7 @@ def _predict_single_pass(img, model, convert_options, drawing_mode='polygon',
     기준으로 자동 스케일한다. two_pass_predict()가 2차(crop 해상도)를 그릴 때는 최종 합성
     캔버스(원본 전체 해상도)의 폭 기준으로 명시적으로 넘겨, "crop이라서 선이 얇아지는" 시각적
     차이가 생기지 않게 한다."""
-    rsz_img, content_box = resize_image(img, stride=64, resize_hw=resize_hw)
+    rsz_img, content_box = resize_image(img, stride=64, resize_hw=resize_hw, pad_square=pad_square)
     img2 = np.repeat(rsz_img[None], 3, axis=0) / 255.
     img_tensor = torch_utils.data_convert(img2[None], **convert_options)
 
@@ -1164,6 +1183,7 @@ def _predict_single_pass(img, model, convert_options, drawing_mode='polygon',
             img_tensor, outputs, save=False, origin_size=img.shape[:2],
             segmentation_mode='crop_and_resize',
             mask_probability_threshold=mask_probability_threshold,
+            overlap_probability_threshold=overlap_probability_threshold,
             segmentation_crop_box_scale=segmentation_crop_box_scale,
             with_source_concat=with_source_concat,
             paste_masks_at_original_size=True,
@@ -1180,15 +1200,32 @@ def _predict_single_pass(img, model, convert_options, drawing_mode='polygon',
     return color_image[0], mask_image[0], instance_results[0]
 
 
+def median_tooth_area_ratio(instance_result):
+    """검출 치아별 mask 면적 / 영상 전체 면적의 중앙값. mask는 원본 해상도이고 각 치아 bbox 안에만
+    값이 있으므로 bbox 영역만 세어 전체 캔버스 스캔 비용을 피한다."""
+    masks = instance_result['masks']
+    if masks is None or len(masks) == 0:
+        return 0.0
+    h, w = masks.shape[-2:]
+    areas = []
+    for mask, box in zip(masks, instance_result['boxes']):
+        x0, y0 = max(0, int(np.floor(box[0]))), max(0, int(np.floor(box[1])))
+        x1, y1 = min(w, int(np.ceil(box[2]))), min(h, int(np.ceil(box[3])))
+        areas.append(np.count_nonzero(mask[y0:y1, x0:x1]) if x1 > x0 and y1 > y0 else 0)
+    return float(np.median(areas)) / float(h * w)
+
+
 def two_pass_predict(img, model, drawing_mode='polygon',
                       mask_probability_threshold=MASK_PROBABILITY_THRESHOLD,
+                      overlap_probability_threshold=None,
                       segmentation_crop_box_scale=1.15, with_source_concat=False,
                       fdi_refinement=True, roi_margin=DEFAULT_TWO_PASS_ROI_MARGIN,
                       roi_shrink_ratio=DEFAULT_TWO_PASS_SHRINK_RATIO,
                       min_scale_gain=DEFAULT_TWO_PASS_MIN_SCALE_GAIN, convert_options=None,
                       pass1_confidence_threshold=0.5,
                       pass2_confidence_threshold=DEFAULT_TWO_PASS_PASS2_CONFIDENCE_THRESHOLD,
-                      polygon_thickness=None, draw_labels=True, label_font_scale=None):
+                      polygon_thickness=None, draw_labels=True, label_font_scale=None,
+                      pad_square=False, max_tooth_area_ratio=DEFAULT_TWO_PASS_MAX_TOOTH_AREA_RATIO):
     """1차: 전체 이미지 추론. 1차에서 검출된 치아 bbox로
     (``rfdetr.datasets.xray_crop_aug.teeth_roi_box_center_aware``, 11/21 정중선을 원점으로 고정한
     대칭 crop -- 학습 때 teeth_roi eval crop의 추론 전용 변형) 2차 crop 영역을 구하고, 그 영역만
@@ -1228,11 +1265,12 @@ def two_pass_predict(img, model, drawing_mode='polygon',
     def pass1_kwargs(render):
         return dict(
             drawing_mode=drawing_mode, mask_probability_threshold=mask_probability_threshold,
+            overlap_probability_threshold=overlap_probability_threshold,
             segmentation_crop_box_scale=segmentation_crop_box_scale,
             with_source_concat=with_source_concat, fdi_refinement=fdi_refinement,
             confidence_threshold=pass1_confidence_threshold, render=render,
             polygon_thickness=polygon_thickness, draw_labels=draw_labels,
-            label_font_scale=label_font_scale)
+            label_font_scale=label_font_scale, pad_square=pad_square)
 
     # 1차는 우선 render=False로 가볍게 돌려 box/fdi/score만 얻는다(ROI/게이팅 판단용). 2차가
     # 실제로 진행되면 1차의 전체 렌더링(원본 해상도 mask paste + contour, pano에서 실측 ~500ms,
@@ -1241,6 +1279,12 @@ def two_pass_predict(img, model, drawing_mode='polygon',
     _, _, inst1 = _predict_single_pass(img, model, convert_options, **pass1_kwargs(render=False))
 
     if inst1['boxes'].shape[0] == 0:
+        color1, mask1, inst1 = _predict_single_pass(img, model, convert_options, **pass1_kwargs(render=True))
+        return color1, mask1, inst1, False, None
+
+    if max_tooth_area_ratio is not None and max_tooth_area_ratio > 0 and \
+            median_tooth_area_ratio(inst1) >= max_tooth_area_ratio:
+        # 치아 1개가 영상에서 차지하는 비율이 큼 (peri) -> 2차 생략, 1-pass로 종료
         color1, mask1, inst1 = _predict_single_pass(img, model, convert_options, **pass1_kwargs(render=True))
         return color1, mask1, inst1, False, None
 
@@ -1280,11 +1324,12 @@ def two_pass_predict(img, model, drawing_mode='polygon',
     color2_crop, mask2_crop, inst2 = _predict_single_pass(
         crop_img, model, convert_options, drawing_mode=drawing_mode,
         mask_probability_threshold=mask_probability_threshold,
+        overlap_probability_threshold=overlap_probability_threshold,
         segmentation_crop_box_scale=segmentation_crop_box_scale,
         with_source_concat=False, fdi_refinement=fdi_refinement,
         confidence_threshold=pass2_confidence_threshold,
         polygon_thickness=full_thickness, draw_labels=draw_labels,
-        label_font_scale=full_font_scale)
+        label_font_scale=full_font_scale, pad_square=pad_square)
 
     # crop-local 좌표 -> 원본 좌표로 평행이동 (각주: 2차 결과가 1차를 완전히 대체한다. 1차에서
     # 검출된 치아는 teeth_roi_box_center_aware 구성상 margin 포함 crop 안에 항상 들어있지만,
@@ -1327,7 +1372,10 @@ def predict_wrapper(img, model=None, drawing_mode='polygon',
                     min_scale_gain=DEFAULT_TWO_PASS_MIN_SCALE_GAIN,
                     pass2_confidence_threshold=DEFAULT_TWO_PASS_PASS2_CONFIDENCE_THRESHOLD,
                     return_two_pass_info=False,
-                    confidence_threshold=None):
+                    confidence_threshold=None,
+                    pad_square=False,
+                    overlap_probability_threshold=None,
+                    max_tooth_area_ratio=DEFAULT_TWO_PASS_MAX_TOOTH_AREA_RATIO):
     """Run one image while preserving the legacy two-value return by default.
 
     When ``return_instance_results`` is true, a third value is returned with
@@ -1376,9 +1424,12 @@ def predict_wrapper(img, model=None, drawing_mode='polygon',
             color_image, mask_image, instance_result, used_two_pass, crop_box = two_pass_predict(
                 img, model, drawing_mode=drawing_mode, roi_margin=roi_margin,
                 roi_shrink_ratio=roi_shrink_ratio, min_scale_gain=min_scale_gain,
+                max_tooth_area_ratio=max_tooth_area_ratio,
                 convert_options=convert_options,
                 pass2_confidence_threshold=pass2_confidence_threshold,
-                draw_labels=draw_labels, label_font_scale=label_font_scale)
+                draw_labels=draw_labels, label_font_scale=label_font_scale,
+                pad_square=pad_square,
+                overlap_probability_threshold=overlap_probability_threshold)
             if return_instance_results:
                 if return_two_pass_info:
                     return color_image, mask_image, instance_result, dict(
@@ -1390,7 +1441,7 @@ def predict_wrapper(img, model=None, drawing_mode='polygon',
         # export model
         rsz_img, input_content_box = resize_image(img, stride=64, resize_hw=EXPORT_FIX_SIZE)
     else:
-        rsz_img, input_content_box = resize_image(img, stride=64)
+        rsz_img, input_content_box = resize_image(img, stride=64, pad_square=pad_square)
     img2 = np.repeat(rsz_img[None], 3, axis=0) / 255.
     img_tensor = torch_utils.data_convert(img2[None], **convert_options)
 
@@ -1417,6 +1468,7 @@ def predict_wrapper(img, model=None, drawing_mode='polygon',
             img_tensor, outputs, save=False, origin_size=img.shape[:2],
             segmentation_mode='crop_and_resize',
             mask_probability_threshold=MASK_PROBABILITY_THRESHOLD,
+            overlap_probability_threshold=overlap_probability_threshold,
             segmentation_crop_box_scale=1.15,
             with_source_concat=False,
             paste_masks_at_original_size=True,
@@ -1733,6 +1785,15 @@ if __name__ == '__main__':
         help='--two-pass 2차 crop이 1차 대비 유효 해상도를 이 배수 이상 올려주지 않으면 2차를 '
              f'생략하고 1-pass로 끝낸다 (기본 {DEFAULT_TWO_PASS_MIN_SCALE_GAIN}, '
              'rfdetr/deploy/scale_gain_stats.py 실측 참고 -- peri류 자동 제외용).',
+    )
+    parser.add_argument(
+        '--max-tooth-area-ratio', '--max_tooth_area_ratio',
+        dest='max_tooth_area_ratio',
+        type=float,
+        default=DEFAULT_TWO_PASS_MAX_TOOTH_AREA_RATIO,
+        help='--two-pass 1차 검출 치아 1개 면적/영상 면적의 중앙값이 이 값 이상이면 peri로 보고 2차를 '
+             f'생략한다 (기본 {DEFAULT_TWO_PASS_MAX_TOOTH_AREA_RATIO}, '
+             'rfdetr/scripts/tooth_area_ratio_stats.py 실측 참고). 음수면 비활성.',
     )
     parser.add_argument(
         '--pass2-confidence-threshold', '--pass2_confidence_threshold',

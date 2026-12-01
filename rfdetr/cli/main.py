@@ -197,6 +197,10 @@ def get_my_arg_parse():
                              '예: \'{"clahe_prob": 0.4, "clahe_clip_limit": [1.5, 3.5], "brightness_contrast_prob": 0.25}\'')
     parser.add_argument('--build_tufts', action='store_true',
                         help='Tufts(kaggle_2222) teeth_polygon.pkl -> ann/*.json 변환(기존 ann 자동 백업) + 변환 점검 후 종료')
+    parser.add_argument('--letterbox_pad_prob', type=float, default=0.0,
+                        help='(train) 짧은 변을 zero padding으로 늘리는 augmentation 확률. export 고정 입력 크기'
+                             '(pano+peri 공용, 예: 640x640)에서 pano 위/아래에 생기는 큰 padding에 적응시키는 용도. '
+                             '0=비활성(기본). 권장 0.3')
     parser.add_argument('--build_json', action='store_true',
                         help='학습 dataset_dir로 평가 GT coco json(원본 좌표, *_v2.json)을 재빌드/검증하고 종료 '
                              '(기존 _v2.json은 자동 백업). --build_tufts와 같이 주면 Tufts 변환 후 빌드')
@@ -209,6 +213,42 @@ def get_my_arg_parse():
     parser.add_argument('--overlap_loss_coef', type=float, default=0.0,
                         help='crop_and_resize에서 이웃 치아와 겹치는 GT 영역에 추가 BCE 가중치(신규, 중첩 영역 학습 강화용). '
                              '0=비활성화(기본). 활성화하려면 예: --overlap_loss_coef 4.0')
+    parser.add_argument('--neighbor_loss_coef', type=float, default=0.0,
+                        help='crop_and_resize에서 "이웃 치아 GT이면서 내 GT는 아닌" 픽셀(이웃 고유 영역) BCE 가중치. '
+                             'overlap_loss_coef(겹침 영역을 1로 당김)의 대칭 항으로, 이웃 치아로 번지는 과검출을 억제. '
+                             '0=비활성화(기본). 예: --neighbor_loss_coef 2.0')
+    parser.add_argument('--edge_align_loss_coef', type=float, default=0.0,
+                        help='crop_and_resize 영상 텍스처 에지 정렬 loss 가중치: GT 경계 띠 안에서 예측 경계가 영상 '
+                             '밝기 에지 위에 놓이도록 유도. 0=비활성화(기본). 예: --edge_align_loss_coef 1.0')
+    parser.add_argument('--num_workers', type=int, default=0,
+                        help='DataLoader worker 수 (기본 0 = 메인 프로세스에서 로딩). 실측(2026-11-30): 0 -> 4로 '
+                             '올리면 데이터 로딩이 GPU 연산 뒤로 숨어 iteration 시간이 절반 이하로 준다.')
+    parser.add_argument('--coco_cache', type=str, default=None,
+                        help="자체 COCO 데이터의 원본 해상도 마스크 래스터화 결과 cache. 'ram' 또는 디렉터리 경로 "
+                             '(예: outputs/cache/coco_masks, worker/run 간 공유). 기본 None = 끔. '
+                             '미리 채우기: rfdetr/scripts/warm_coco_cache.py')
+    parser.add_argument('--lr_scheduler', type=str, default='step', choices=['step', 'cosine'],
+                        help="'step': lr_drop epoch에서 1/10 (기본), 'cosine': iteration마다 cosine 감소")
+    parser.add_argument('--lr_drop', type=int, default=100, help="step 스케줄러에서 lr을 1/10로 내리는 epoch")
+    parser.add_argument('--lr_min_factor', type=float, default=0.0,
+                        help='cosine 스케줄러의 최종 lr 비율 (초기 lr 대비)')
+    parser.add_argument('--warmup_epochs', type=float, default=0.0, help='선형 warmup epoch 수 (기본 0)')
+    parser.add_argument('--train_only', type=str, default=None, choices=['refine_head'],
+                        help="'refine_head': 검출기를 얼리고 crop refine head만 학습 (박스/FDI 결과는 pretrain과 동일하게 유지)")
+    parser.add_argument('--train_annotations', type=str, default=None,
+                        help='자체 COCO train annotation json 경로 override (예: 라벨 정리본). 영상 폴더는 그대로.')
+    parser.add_argument('--pair_overlap_loss_coef', type=float, default=0.0,
+                        help='crop_and_resize 쌍 단위 과중첩 loss 가중치: 같은 영상의 치아 쌍에서 예측 교집합이 '
+                             'GT 교집합을 넘는 만큼만 벌점. 0=비활성화(기본).')
+    parser.add_argument('--crop_box_jitter_scale', type=float, nargs=2, default=[1.0, 1.0], metavar=('LOW', 'HIGH'),
+                        help='(학습 전용) refine head crop에 쓰는 GT 박스를 축별로 U(LOW, HIGH)배 한다. 1 1 = 끔(기본). '
+                             '끄면 head가 영상이 아니라 crop 틀 기준으로 마스크를 그리게 된다 '
+                             '(rfdetr/scripts/crop_box_sensitivity.py). 예: 0.9 1.3')
+    parser.add_argument('--crop_box_jitter_shift', type=float, default=0.0,
+                        help='(학습 전용) refine head crop 박스 중심을 박스 크기의 ±이 비율만큼 무작위 이동. 예: 0.05')
+    parser.add_argument('--letterbox_pad_min_aspect', type=float, default=1.0,
+                        help='letterbox pad augmentation을 적용할 최소 가로세로 비율(긴 변/짧은 변). '
+                             '1.0=모든 비정사각 입력(기존 동작), 1.5=pano류에만 적용(추론 pad_square와 동일 기준).')
     parser.add_argument('--lr', type=float, default=1e-4, help='head/decoder 학습률 (코드 기본값 1e-4)')
     parser.add_argument('--lr_encoder', type=float, default=1.5e-4,
                         help='DINOv2 backbone 학습률 (코드 기본값 1.5e-4, head lr보다 큼). '
@@ -283,21 +323,16 @@ def train_from_xray_teeth_dir():
                     # 1104: 1022 대비 치근단(periapical) 방사선 데이터 추가. 신규 치근단 이미지는 파일명에
                     # 'peri' 키워드가 없고 해상도가 작음(<=1000x1000) -- XrayPnoaramicInstance가 해상도 기준으로
                     # 자동 식별해 crop augmentation 대상에서 제외한다 (rfdetr/datasets/xraypanoramic.py 참고).
-                    ('/data1/jooyonglee/reverse_tomo/xray_panoramic/cbct_ios_dcm_latest_1106/train/',
-                    '/data1/jooyonglee/reverse_tomo/xray_panoramic/cbct_ios_dcm_latest_1106/train/annotations.json'),
-                    (
-                        '/data1/jooyonglee/reverse_tomo/xray_panoramic/seoul_univ_inspect_1106/train/',
-                        '/data1/jooyonglee/reverse_tomo/xray_panoramic/seoul_univ_inspect_1106/train/annotations.json',
-                    )
+                    # 1127: cbct_ios_dcm + seoul_univ + public(TSD, DENTEX) 통합 데이터셋 (train 2051 / valid 228).
+                    # 이전(1106): cbct_ios_dcm_latest_1106/train + seoul_univ_inspect_1106/train
+                    ('/data1/jooyonglee/reverse_tomo/xray_panoramic/cbct_ios_seoul_univ_public/train/',
+                    '/data1/jooyonglee/reverse_tomo/xray_panoramic/cbct_ios_seoul_univ_public/train/annotations.json'),
                 ]
             # ③ 자체 데이터 val split (평가 GT에 합쳐서 평가)
+            # 이전(1106): cbct_ios_dcm_latest_1104/valid + seoul_univ_inspect_1106/valid
             coco_directories_val = [
-                    ('/data1/jooyonglee/reverse_tomo/xray_panoramic/cbct_ios_dcm_latest_1104/valid/',
-                    '/data1/jooyonglee/reverse_tomo/xray_panoramic/cbct_ios_dcm_latest_1104/valid/annotations.json'),
-                                        (
-                        '/data1/jooyonglee/reverse_tomo/xray_panoramic/seoul_univ_inspect_1106/valid/',
-                        '/data1/jooyonglee/reverse_tomo/xray_panoramic/seoul_univ_inspect_1106/valid/annotations.json',
-                    )
+                    ('/data1/jooyonglee/reverse_tomo/xray_panoramic/cbct_ios_seoul_univ_public/valid/',
+                    '/data1/jooyonglee/reverse_tomo/xray_panoramic/cbct_ios_seoul_univ_public/valid/annotations.json'),
                 ]
             
             # coco_directories_val = None
@@ -349,6 +384,14 @@ def train_from_xray_teeth_dir():
             json_base_dirs = []
             
     args = get_my_arg_parse()
+    if args.train_annotations:
+        # 라벨 정리본 등으로 train annotation만 교체 (영상 폴더는 첫 번째 coco_directories 그대로)
+        assert len(coco_directories) == 1, '--train_annotations는 coco_directories가 1개일 때만 지원'
+        coco_directories = [(coco_directories[0][0], args.train_annotations)]
+        print(f'[info] train annotations override: {args.train_annotations}')
+    # scratch 학습: dinov2 tiny + patch16 조합은 공개 사전학습 가중치가 없으므로 완전 랜덤 초기화가 된다.
+    if args.pretrain_weights is not None and args.pretrain_weights.lower() in ('', 'none', 'scratch'):
+        args.pretrain_weights = None
 
     if torch.device(args.device).type == 'cuda':
         torch.cuda.set_device(torch.device(args.device))
@@ -440,8 +483,13 @@ def train_from_xray_teeth_dir():
         coarse_hint_scale=0.35,
         refine_outer_boundary_loss_coef=args.refine_outer_boundary_loss_coef,
         overlap_loss_coef=args.overlap_loss_coef,
+        neighbor_loss_coef=args.neighbor_loss_coef,
+        edge_align_loss_coef=args.edge_align_loss_coef,
+        pair_overlap_loss_coef=args.pair_overlap_loss_coef,
         segmentation_crop_box_scale=1.15,
         coarse_hint_dropout=0.30,
+        crop_box_jitter_scale=tuple(args.crop_box_jitter_scale),
+        crop_box_jitter_shift=args.crop_box_jitter_shift,
         # pretrain_weights="output/xray_teeth33_dinov2tiny_small_seg_crop_retrain/checkpoint0059.pth",
         pretrain_weights=args.pretrain_weights,
         # "output/xray_teeth33_dinov2tiny_small_seg_crop_retrain/checkpoint0059.pth",
@@ -475,6 +523,9 @@ def train_from_xray_teeth_dir():
         'resize_policy': 'long_side_keep_ratio_letterbox_stride64',
         'contrast_aug': contrast_aug,
         'contrast_aug_cfg': contrast_aug_cfg,
+        'dataset_dir': dataset_dir,
+        'coco_directories': coco_directories,
+        'coco_directories_val': coco_directories_val,
     })
 
     rf_detr.train(
@@ -487,7 +538,12 @@ def train_from_xray_teeth_dir():
         dataset_file='xray_teeth',
         # coco_path=teeth_dir,
         batch_size=args.batch_size,
-        num_workers=0,
+        num_workers=args.num_workers,
+        coco_cache=args.coco_cache,
+        lr_scheduler=args.lr_scheduler,
+        lr_drop=args.lr_drop,
+        lr_min_factor=args.lr_min_factor,
+        warmup_epochs=args.warmup_epochs,
         square_resize=False,
         # segmentation_head=True,
         mask_ce_loss_coef=5.,
@@ -504,6 +560,9 @@ def train_from_xray_teeth_dir():
         coarse_hint_scale=0.35,
         refine_outer_boundary_loss_coef=args.refine_outer_boundary_loss_coef,
         overlap_loss_coef=args.overlap_loss_coef,
+        neighbor_loss_coef=args.neighbor_loss_coef,
+        edge_align_loss_coef=args.edge_align_loss_coef,
+        pair_overlap_loss_coef=args.pair_overlap_loss_coef,
         mask_boundary_loss_coef=args.mask_boundary_loss_coef,
         lr=args.lr,
         lr_encoder=args.lr_encoder,
@@ -530,6 +589,9 @@ def train_from_xray_teeth_dir():
         eval_xray_crop_seed=args.eval_xray_crop_seed,
         contrast_aug=contrast_aug,
         contrast_aug_cfg=contrast_aug_cfg,
+        letterbox_pad_prob=args.letterbox_pad_prob,
+        letterbox_pad_min_aspect=args.letterbox_pad_min_aspect,
+        train_only=args.train_only,
         # **args.__dict__
         
         # dataset -config

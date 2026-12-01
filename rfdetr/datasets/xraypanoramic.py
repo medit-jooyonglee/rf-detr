@@ -6,6 +6,7 @@ import json
 import os
 import cv2
 import numpy as np
+import torch
 from scipy.interpolate import RegularGridInterpolator
 # from shapely import transform
 from torch.utils.data.dataloader import DataLoader, Dataset
@@ -266,12 +267,56 @@ class XrayPnoramic(Dataset):
             pass
         return target
     
+    def _init_coco_cache(self, coco_cache):
+        """coco_cache: None(끔) | 'ram'(프로세스 메모리) | 디렉터리 경로(디스크, worker/run 간 공유).
+        폴리곤 -> 원본 해상도 마스크 래스터화(샘플 로딩 시간의 대부분) 결과만 저장하고 영상은 매번 디코딩한다."""
+        self.coco_cache = coco_cache or None
+        self._coco_cache_ram = {}
+        self._coco_cache_dir = None
+        if self.coco_cache and self.coco_cache != 'ram' and self.coco_directories:
+            import hashlib
+            parts = [(img_dir, ann, os.path.getsize(ann), int(os.path.getmtime(ann)))
+                     for img_dir, ann in self.coco_directories]
+            key = hashlib.md5(repr(parts).encode()).hexdigest()[:12]  # annotation 파일이 바뀌면 다른 폴더
+            self._coco_cache_dir = os.path.join(self.coco_cache, key)
+            os.makedirs(self._coco_cache_dir, exist_ok=True)
+            get_logger().info(f'coco mask cache dir: {self._coco_cache_dir}')
+
+    def _load_coco_sample(self, index):
+        """coco_apis[index]와 같은 (PIL image, target)을 돌려준다. coco_cache가 켜져 있으면 target은 캐시에서 복원."""
+        if not getattr(self, 'coco_cache', None):
+            return self.coco_apis[index]
+        packed = None
+        path = None
+        if self._coco_cache_dir is None:
+            packed = self._coco_cache_ram.get(index)
+        else:
+            path = os.path.join(self._coco_cache_dir, f'{index:06d}.npz')
+            if os.path.exists(path):
+                try:
+                    with np.load(path) as data:
+                        packed = {k: data[k] for k in data.files}
+                except Exception:
+                    packed = None  # 쓰는 중이거나 손상된 파일 -> 다시 만든다
+        if packed is None:
+            src, target = self.coco_apis[index]
+            packed = pack_coco_target(target)
+            if path is None:
+                self._coco_cache_ram[index] = packed
+            else:
+                tmp = f'{path}.{os.getpid()}.tmp.npz'
+                np.savez(tmp, **packed)
+                os.replace(tmp, path)
+            return src, target
+        src = self.coco_apis._load_image(self.coco_apis.ids[index])
+        return src, unpack_coco_target(packed)
+
     def _read_coco_image(self, index, resizing=True, _retries_left=3):
         # merge_coco_directories()에서 한 번 걸러내지만, 신규 데이터가 계속 추가되는 파이프라인 특성상
         # (활발히 복사/변환 중인 파일을 워커가 때마침 읽는 경우 등) 런타임에도 드물게 읽기 실패가 날 수
         # 있다. DataLoader worker 전체가 죽는 대신 경고만 남기고 다른 샘플로 대체한다.
         try:
-            src, target = self.coco_apis[index]
+            src, target = self._load_coco_sample(index)
         except Exception as e:
             if _retries_left <= 0:
                 raise
@@ -333,6 +378,7 @@ class XrayPnoramic(Dataset):
             target_rsz_img = self.get_target_image_size(src.shape[:2])
             if crop_plan is not None and crop_plan['target_hw'] is not None:
                 target_rsz_img = crop_plan['target_hw']
+            target_rsz_img = self._sample_letterbox_pad_size(*target_rsz_img)
             resizer = ResizeCocoSample(target_rsz_img)
             rsz_src, rsz_target = resizer(src, target)
             rsz_src = np.transpose(rsz_src, [2, 0, 1]) if rsz_src.ndim == 3 else rsz_src[None, ...]
@@ -541,6 +587,52 @@ def create_albu_transform(max_rotate_degree=8, **params):
         keypoint_params=A.KeypointParams(format='xy', remove_invisible=False)
     )
     
+_COCO_CACHE_TENSOR_KEYS = ('boxes', 'labels', 'image_id', 'area', 'iscrowd', 'orig_size', 'size')
+
+
+def pack_coco_target(target):
+    """ConvertCoco target(원본 해상도 [N,H,W] bool masks 포함)을 작은 numpy dict로 압축한다.
+    마스크는 인스턴스별 bbox ROI만 잘라 packbits로 저장 (pano 1장 ~93MB -> 수십 KB)."""
+    packed = {k: np.asarray(target[k]) for k in _COCO_CACHE_TENSOR_KEYS if k in target}
+    masks = target.get('masks')
+    if masks is None:
+        return packed
+    masks = np.asarray(masks).astype(bool)
+    rois = np.zeros((len(masks), 4), dtype=np.int32)  # y0, y1, x0, x1 (빈 마스크는 0,0,0,0)
+    bits = []
+    for i, mask in enumerate(masks):
+        ys = np.flatnonzero(mask.any(axis=1))
+        if not len(ys):
+            continue
+        xs = np.flatnonzero(mask[ys[0]:ys[-1] + 1].any(axis=0))
+        rois[i] = (ys[0], ys[-1] + 1, xs[0], xs[-1] + 1)
+        bits.append(np.packbits(mask[ys[0]:ys[-1] + 1, xs[0]:xs[-1] + 1], axis=None))
+    packed['mask_hw'] = np.asarray(masks.shape[-2:], dtype=np.int32)
+    packed['mask_rois'] = rois
+    packed['mask_bits'] = np.concatenate(bits) if bits else np.zeros((0,), dtype=np.uint8)
+    return packed
+
+
+def unpack_coco_target(packed):
+    """pack_coco_target의 역변환. ConvertCoco가 돌려주던 것과 같은 dtype/shape의 torch target을 새로 만든다."""
+    target = {k: torch.as_tensor(np.array(packed[k])) for k in _COCO_CACHE_TENSOR_KEYS if k in packed}
+    if 'mask_rois' in packed:
+        height, width = (int(v) for v in packed['mask_hw'])
+        rois, bits = packed['mask_rois'], packed['mask_bits']
+        masks = np.zeros((len(rois), height, width), dtype=bool)
+        offset = 0
+        for i, (y0, y1, x0, x1) in enumerate(rois):
+            count = int(y1 - y0) * int(x1 - x0)
+            if count == 0:
+                continue
+            nbytes = (count + 7) // 8
+            masks[i, y0:y1, x0:x1] = np.unpackbits(
+                bits[offset:offset + nbytes], count=count).reshape(y1 - y0, x1 - x0).astype(bool)
+            offset += nbytes
+        target['masks'] = torch.from_numpy(masks)
+    return target
+
+
 def merge_coco_directories(coco_directories, include_masks):
     """Merge several (img_folder, annot_file) COCO sources into one CocoDetection,
     so downstream positional indexing (coco_apis[i], coco_apis.ids) and attribute
@@ -651,8 +743,19 @@ class XrayPnoaramicInstance(XrayPnoramic):
                  eval_xray_crop_seed: int = 42,
                  contrast_aug: Union[bool, Dict] = False,
                  contrast_aug_cfg: Optional[Dict] = None,
+                 letterbox_pad_prob: float = 0.0,
+                 letterbox_pad_square_prob: float = 0.5,
+                 letterbox_pad_min_aspect: float = 1.0,
+                 coco_cache: Optional[str] = None,
                  **kwargs):
         """
+        letterbox_pad_prob: (train 전용) 짧은 변을 zero padding으로 늘려 letterbox 캔버스를 키우는 augmentation 확률.
+            export 모델은 입력 크기가 고정이라 pano(가로형)와 peri(세로형/정사각)를 한 크기(예: 640x640)로
+            같이 받으면 pano는 위/아래, 세로형 peri는 좌/우에 큰 zero padding이 생긴다. 학습은 원래 긴 변 640 +
+            stride 64 올림만 해서 padding이 거의 없으므로, 이 분포 차이를 메우기 위해 확률적으로 padding을 넣는다.
+            내용물은 배포 letterbox(rfdetr/deploy/predict.py::resize_image)와 같게 가운데 정렬한다.
+        letterbox_pad_square_prob: padding이 적용될 때 정사각(긴 변 x 긴 변, 실제 export 형태)까지 늘릴 확률.
+            나머지는 현재 크기~정사각 사이 stride 64 배수 중 무작위.
         xray_crop_mode: 학습 샘플 crop 방식 (기본 None: 비활성). eval_xray_crop=True면 검증에도 적용.
             'periapical' : 치근단 방사선 모사 (이웃 치아 3~5개, 상악/하악/상하악 노출, 사선/둥근 모서리)
             'teeth_roi'  : two-pass 2차 입력 (전체 치아 영역 + margin, 비관심 영역 제거)
@@ -682,6 +785,7 @@ class XrayPnoaramicInstance(XrayPnoramic):
             self.coco_apis = merge_coco_directories(coco_directories, include_masks)
         else:
             self.coco_apis = None
+        self._init_coco_cache(coco_cache)
         self.augment_en = augment_en
         path_lists = [img_folder] if isinstance(img_folder, str) else img_folder
         XrayPnoramic.__init__(self,
@@ -730,6 +834,14 @@ class XrayPnoaramicInstance(XrayPnoramic):
             logger.info(f'xray crop augmentation: probs={self.xray_crop_modes}, full_image={full_prob:.2f}, '
                         f'cfg={self.xray_crop_cfg}')
 
+        self.letterbox_pad_prob = float(letterbox_pad_prob) if name == 'train' else 0.0
+        self.letterbox_pad_square_prob = float(letterbox_pad_square_prob)
+        # 긴 변/짧은 변이 이 값 이상인 입력(pano류)에만 패딩. 추론 pad_square(PAD_SQUARE_MIN_ASPECT)와 같은 기준으로 맞출 때 1.5.
+        self.letterbox_pad_min_aspect = float(letterbox_pad_min_aspect)
+        if self.letterbox_pad_prob > 0:
+            logger.info(f'letterbox pad augmentation: prob={self.letterbox_pad_prob}, '
+                        f'square_prob={self.letterbox_pad_square_prob}, min_aspect={self.letterbox_pad_min_aspect}')
+
         # 명암(contrast) augmentation: train split에서만 적용 (eval/val은 항상 원본 분포로 평가)
         self.contrast_aug_cfg = None
         if contrast_aug and name == 'train':
@@ -755,6 +867,24 @@ class XrayPnoaramicInstance(XrayPnoramic):
     def _is_peri_sample(self, full_index, img_hw):
         """파일명('peri' 키워드) 또는 해상도(<=1000x1000) 중 하나라도 해당하면 치근단 방사선으로 간주."""
         return self._is_peri_filename(full_index) or self._is_small_resolution(img_hw)
+
+    def _sample_letterbox_pad_size(self, target_h, target_w, stride=64):
+        """letterbox_pad_prob 확률로 짧은 변을 stride 배수 단위로 늘린 (H, W)를 돌려준다 (긴 변은 그대로).
+        늘어난 영역은 호출부의 가운데 정렬 letterbox가 0으로 채운다. 가로형(pano)은 위/아래, 세로형은 좌/우."""
+        prob = getattr(self, 'letterbox_pad_prob', 0.0)
+        if prob <= 0 or target_h == target_w or np.random.uniform() >= prob:
+            return target_h, target_w
+        short, long_side = min(target_h, target_w), max(target_h, target_w)
+        if long_side / max(1, short) < getattr(self, 'letterbox_pad_min_aspect', 1.0):
+            return target_h, target_w
+        candidates = np.arange(short + stride, long_side + 1, stride)
+        if len(candidates) == 0:
+            return target_h, target_w
+        if np.random.uniform() < self.letterbox_pad_square_prob:
+            new_short = int(candidates[-1])
+        else:
+            new_short = int(np.random.choice(candidates))
+        return (new_short, target_w) if target_h < target_w else (target_h, new_short)
 
     def _sample_crop_plan(self, boxes_xyxy, labels, img_hw, index=0, full_index=None):
         """원본 해상도 기준 crop 계획 (xray_crop_aug.sample_crop). 비활성/전체 영상 선택/실패 시 None."""
@@ -782,9 +912,11 @@ class XrayPnoaramicInstance(XrayPnoramic):
         boxes = np.zeros((len(masks), 4), dtype=np.float32)
         area = masks.reshape(len(masks), -1).sum(axis=1) if len(masks) else np.zeros([0])
         for i, m in enumerate(masks):
-            ys, xs = np.nonzero(m)
-            if len(xs):
-                boxes[i] = [xs.min(), ys.min(), xs.max() + 1, ys.max() + 1]
+            # np.nonzero(m)로 전체 좌표를 만드는 대신 행/열 투영만 본다 (결과 동일, 훨씬 빠름)
+            ys = np.flatnonzero(m.any(axis=1))
+            if len(ys):
+                xs = np.flatnonzero(m[ys[0]:ys[-1] + 1].any(axis=0))
+                boxes[i] = [xs[0], ys[0], xs[-1] + 1, ys[-1] + 1]
         return boxes, area
 
     @staticmethod
@@ -1040,6 +1172,7 @@ class XrayPnoaramicInstance(XrayPnoramic):
         if crop_plan is not None and crop_plan['target_hw'] is not None:
             target_img_size = crop_plan['target_hw']  # PA: 긴 변 기준 크기 (가로형/세로형)
         target_h, target_w = target_img_size
+        target_h, target_w = self._sample_letterbox_pad_size(target_h, target_w)
         src_h, src_w = src.shape[:2]
         scale = min(target_w / src_w, target_h / src_h)
         resized_w = int(round(src_w * scale))

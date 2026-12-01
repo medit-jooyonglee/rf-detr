@@ -133,6 +133,10 @@ def train_one_epoch(
 
             with autocast(**get_autocast_args(args)):
                 outputs = model(new_samples, new_targets)
+                if criterion.weight_dict.get('loss_mask_refine_edge', 0.0) > 0:
+                    # texture edge-alignment loss needs the input image (same padded frame as target['masks'])
+                    for target, image in zip(new_targets, new_samples.tensors):
+                        target['image'] = image
                 loss_dict = criterion(outputs, new_targets)
                 weight_dict = criterion.weight_dict
                 losses = sum(
@@ -437,6 +441,7 @@ def draw_preditions_boxes(
     fname='', origin_size=None,
     segmentation_mode='full_image',
     mask_probability_threshold=0.5,
+    overlap_probability_threshold=None,
     segmentation_crop_box_scale=1.15,
     with_source_concat=False,
     paste_masks_at_original_size=False,
@@ -483,6 +488,13 @@ def draw_preditions_boxes(
         confidence_threshold: NMS 이전 post-NMS score 하한 (``pred_scores > confidence_threshold``
             인 쿼리만 남긴다). 기본 0.5. 치아 32-class라 0.5가 과도하게 엄격할 수 있어 two-pass
             2차 등에서 별도로 낮춰 평가해볼 수 있게 매개변수화함.
+        overlap_probability_threshold: ``None``(기본)이면 각 인스턴스 마스크를
+            ``mask_probability_threshold`` 하나로만 독립 이진화한다(기존 동작). 값을 주면
+            (``mask_probability_threshold``보다 커야 함) 두 치아 이상이 같은 픽셀을 차지하는
+            중첩 영역에서만 그 값을 넘는 인스턴스만 그 픽셀을 유지하고, 그렇지 않은 인스턴스는
+            해당 픽셀만 깎여나간다(비중첩 영역은 기존 임계값 그대로라 영향 없음).
+            ``rfdetr.models.segmentation_head.resolve_overlap_masks`` 참고.
+            ``segmentation_mode='crop_and_resize'``에서만 적용된다.
     """
     if drawing_mode not in ('mask', 'polygon'):
         raise ValueError(f"drawing_mode must be 'mask' or 'polygon', got {drawing_mode!r}")
@@ -508,6 +520,7 @@ def draw_preditions_boxes(
                 nms_refinement=nms_refinement, fname=fname, origin_size=origin_size,
                 segmentation_mode=segmentation_mode,
                 mask_probability_threshold=mask_probability_threshold,
+                overlap_probability_threshold=overlap_probability_threshold,
                 segmentation_crop_box_scale=segmentation_crop_box_scale,
                 with_source_concat=with_source_concat,
                 paste_masks_at_original_size=paste_masks_at_original_size,
@@ -645,7 +658,16 @@ def draw_preditions_boxes(
             mask_probability_threshold / (1.0 - mask_probability_threshold)
         )
         if segmentation_mode == 'crop_and_resize':
-            from rfdetr.models.segmentation_head import paste_masks_to_numpy
+            from rfdetr.models.segmentation_head import paste_masks_to_numpy, resolve_overlap_masks
+            mask_logit_threshold_hi = None
+            if overlap_probability_threshold is not None:
+                if not mask_probability_threshold < overlap_probability_threshold < 1.0:
+                    raise ValueError(
+                        "overlap_probability_threshold must be between "
+                        "mask_probability_threshold and 1.")
+                mask_logit_threshold_hi = math.log(
+                    overlap_probability_threshold / (1.0 - overlap_probability_threshold)
+                )
 
             # ROI masks are expensive to reconstruct at full image resolution.
             # Select positive, NMS-surviving queries before pasting so discarded
@@ -686,14 +708,12 @@ def draw_preditions_boxes(
                 # the full canvas on CPU after -- identical output, see
                 # `rfdetr/deploy/profile_paste_masks.py` for the correctness
                 # check against the old path.
-                pred_masks_label.append(
-                    paste_masks_to_numpy(
-                        batch_masks,
-                        torch.as_tensor(paste_boxes, device=pred_masks.device),
-                        paste_size,
-                        mask_logit_threshold,
-                    )
-                )
+                boxes_t = torch.as_tensor(paste_boxes, device=pred_masks.device)
+                masks_lo = paste_masks_to_numpy(batch_masks, boxes_t, paste_size, mask_logit_threshold)
+                if mask_logit_threshold_hi is not None:
+                    masks_hi = paste_masks_to_numpy(batch_masks, boxes_t, paste_size, mask_logit_threshold_hi)
+                    masks_lo = resolve_overlap_masks(masks_lo, masks_hi)
+                pred_masks_label.append(masks_lo)
         else:
             mask_boxes_render = None
             pred_masks = F.interpolate(

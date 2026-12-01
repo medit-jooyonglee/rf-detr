@@ -42,12 +42,25 @@ class ModelConfig(BaseModel):
     coarse_hint_scale: float = 0.35
     segmentation_crop_box_scale: float = 1.15
     coarse_hint_dropout: float = 0.30
+    # (crop_and_resize, train only) per-axis random scale range and relative centre shift applied to the GT box
+    # used for the refine-head crop. (1.0, 1.0) / 0.0 = off (crop framed exactly by the GT box).
+    crop_box_jitter_scale: Tuple[float, float] = (1.0, 1.0)
+    crop_box_jitter_shift: float = 0.0
     refine_outer_boundary_loss_coef: float = 4.0
     # extra weight on a BCE term restricted to pixels where this instance's GT
     # mask is also covered by a neighboring instance's GT mask (crop_and_resize only).
     # helps the refine head keep predicting into genuinely overlapping teeth instead
     # of shrinking away from the shared region.
     overlap_loss_coef: float = 4.0
+    # (crop_and_resize) BCE restricted to pixels owned by a neighbouring GT tooth but not by this one --
+    # the symmetric counterpart of overlap_loss_coef, penalising bleed into a neighbour's exclusive area.
+    neighbor_loss_coef: float = 0.0
+    # (crop_and_resize) image-texture edge alignment: predicted mask edges inside the GT boundary band
+    # should sit on image intensity edges. 0 = off.
+    edge_align_loss_coef: float = 0.0
+    # (crop_and_resize) pairwise excess-overlap: for each pair of GT teeth in an image, penalise only the part
+    # of the predicted soft intersection that exceeds the GT intersection. 0 = off.
+    pair_overlap_loss_coef: float = 0.0
 
     # dino-v2 antialias option
     antialias: bool = True
@@ -184,6 +197,15 @@ class TrainConfig(BaseModel):
     coarse_hint_dropout: float = 0.30
     refine_outer_boundary_loss_coef: float = 4.0
     overlap_loss_coef: float = 4.0
+    # (crop_and_resize) BCE restricted to pixels owned by a neighbouring GT tooth but not by this one --
+    # the symmetric counterpart of overlap_loss_coef, penalising bleed into a neighbour's exclusive area.
+    neighbor_loss_coef: float = 0.0
+    # (crop_and_resize) image-texture edge alignment: predicted mask edges inside the GT boundary band
+    # should sit on image intensity edges. 0 = off.
+    edge_align_loss_coef: float = 0.0
+    # (crop_and_resize) pairwise excess-overlap: for each pair of GT teeth in an image, penalise only the part
+    # of the predicted soft intersection that exceeds the GT intersection. 0 = off.
+    pair_overlap_loss_coef: float = 0.0
 
 
 class SegmentationTrainConfig(TrainConfig):
