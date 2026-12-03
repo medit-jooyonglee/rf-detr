@@ -1173,16 +1173,7 @@ class XrayPnoaramicInstance(XrayPnoramic):
             target_img_size = crop_plan['target_hw']  # PA: 긴 변 기준 크기 (가로형/세로형)
         target_h, target_w = target_img_size
         target_h, target_w = self._sample_letterbox_pad_size(target_h, target_w)
-        src_h, src_w = src.shape[:2]
-        scale = min(target_w / src_w, target_h / src_h)
-        resized_w = int(round(src_w * scale))
-        resized_h = int(round(src_h * scale))
-        offset_x = (target_w - resized_w) // 2
-        offset_y = (target_h - resized_h) // 2
-
-        resized_src = cv2.resize(src, (resized_w, resized_h), interpolation=cv2.INTER_LINEAR)
-        src_rsz = np.zeros((target_h, target_w), dtype=src.dtype)
-        src_rsz[offset_y:offset_y + resized_h, offset_x:offset_x + resized_w] = resized_src
+        src_rsz, scale, offset_x, offset_y, resized_w, resized_h = letterbox_resize(src, target_h, target_w)
         src_rsz = np.repeat(src_rsz[..., None], 3, axis=-1) if src_rsz.ndim == 2 else src_rsz
 
         scale_wh = np.array([scale, scale], dtype=np.float32)
@@ -1752,6 +1743,25 @@ def get_size(image_shape, refenrece_width:int=640, stride:int=64):
             for value in size
         )
     return size
+
+
+def letterbox_resize(image, target_h, target_w):
+    """Keep-ratio resize into a (target_h, target_w) zero canvas, content centred (INTER_LINEAR).
+
+    The one letterbox used by training (XrayPnoaramicInstance.__getitem__) and inference
+    (rfdetr/deploy/predict.py::resize_image), so both see the same input.
+    -> (canvas, scale, offset_x, offset_y, resized_w, resized_h)
+    """
+    src_h, src_w = image.shape[:2]
+    scale = min(target_w / src_w, target_h / src_h)
+    resized_w = int(round(src_w * scale))
+    resized_h = int(round(src_h * scale))
+    offset_x = (target_w - resized_w) // 2
+    offset_y = (target_h - resized_h) // 2
+    resized = cv2.resize(image, (resized_w, resized_h), interpolation=cv2.INTER_LINEAR)
+    canvas = np.zeros((target_h, target_w, *image.shape[2:]), dtype=image.dtype)
+    canvas[offset_y:offset_y + resized_h, offset_x:offset_x + resized_w] = resized
+    return canvas, scale, offset_x, offset_y, resized_w, resized_h
 
         
 

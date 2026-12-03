@@ -146,12 +146,13 @@ def resize_image(image, stride=64, target_width=640, resize_hw=None, pad_square=
 
     pad_square: 가변 크기 경로에서 캔버스를 긴 변 x 긴 변(W=H)으로 만든다. 내용물 스케일은 그대로이고
     짧은 변 쪽만 0으로 패딩된다 (pano는 상/하 패딩). 긴 변/짧은 변 비율이 PAD_SQUARE_MIN_ASPECT 이상인
-    입력(pano류)에만 적용하고 peri류는 그대로 둔다."""
+    입력(pano류)에만 적용하고 peri류는 그대로 둔다.
+
+    캔버스 크기 계산과 letterbox는 학습 전처리 함수(rfdetr.datasets.xraypanoramic.get_size /
+    letterbox_resize)를 그대로 쓴다 -- 학습 eval 입력과 같은 결과."""
+    from rfdetr.datasets.xraypanoramic import get_size, letterbox_resize
     if resize_hw is None:
-        size = get_target_image_size(
-            image.shape[:2], rererence_width=target_width
-        )
-        target_h, target_w = get_image_size(size, stride=stride)
+        target_h, target_w = get_size(image.shape[:2], refenrece_width=target_width, stride=stride)
         src_long, src_short = max(image.shape[:2]), max(1, min(image.shape[:2]))
         if pad_square and src_long / src_short >= PAD_SQUARE_MIN_ASPECT:
             target_h = target_w = max(target_h, target_w)
@@ -162,18 +163,7 @@ def resize_image(image, stride=64, target_width=640, resize_hw=None, pad_square=
         if target_h <= 0 or target_w <= 0:
             raise ValueError("resize_hw dimensions must be positive.")
 
-    src_h, src_w = image.shape[:2]
-    scale = min(target_w / src_w, target_h / src_h)
-    resized_w = int(round(src_w * scale))
-    resized_h = int(round(src_h * scale))
-    resized = cv2.resize(
-        image, (resized_w, resized_h), interpolation=cv2.INTER_LINEAR
-    )
-    offset_x = (target_w - resized_w) // 2
-    offset_y = (target_h - resized_h) // 2
-    canvas_shape = (target_h, target_w, *image.shape[2:])
-    canvas = np.zeros(canvas_shape, dtype=image.dtype)
-    canvas[offset_y:offset_y + resized_h, offset_x:offset_x + resized_w] = resized
+    canvas, _, offset_x, offset_y, resized_w, resized_h = letterbox_resize(image, target_h, target_w)
     content_box = (
         offset_x,
         offset_y,
@@ -1225,8 +1215,11 @@ def two_pass_predict(img, model, drawing_mode='polygon',
                       pass1_confidence_threshold=0.5,
                       pass2_confidence_threshold=DEFAULT_TWO_PASS_PASS2_CONFIDENCE_THRESHOLD,
                       polygon_thickness=None, draw_labels=True, label_font_scale=None,
-                      pad_square=False, max_tooth_area_ratio=DEFAULT_TWO_PASS_MAX_TOOTH_AREA_RATIO):
-    """1차: 전체 이미지 추론. 1차에서 검출된 치아 bbox로
+                      pad_square=False, max_tooth_area_ratio=DEFAULT_TWO_PASS_MAX_TOOTH_AREA_RATIO,
+                      resize_hw=None):
+    """resize_hw: export(torch.jit) 모델의 고정 입력 크기 (H, W) -- 1차/2차/scale_gain 모두 이 크기로 letterbox.
+
+    1차: 전체 이미지 추론. 1차에서 검출된 치아 bbox로
     (``rfdetr.datasets.xray_crop_aug.teeth_roi_box_center_aware``, 11/21 정중선을 원점으로 고정한
     대칭 crop -- 학습 때 teeth_roi eval crop의 추론 전용 변형) 2차 crop 영역을 구하고, 그 영역만
     다시 letterbox해 고해상도로 재추론한다 (넓은 panoramic 전체를 640폭으로 욱여넣는 대신 치아
@@ -1270,7 +1263,7 @@ def two_pass_predict(img, model, drawing_mode='polygon',
             with_source_concat=with_source_concat, fdi_refinement=fdi_refinement,
             confidence_threshold=pass1_confidence_threshold, render=render,
             polygon_thickness=polygon_thickness, draw_labels=draw_labels,
-            label_font_scale=label_font_scale, pad_square=pad_square)
+            label_font_scale=label_font_scale, pad_square=pad_square, resize_hw=resize_hw)
 
     # 1차는 우선 render=False로 가볍게 돌려 box/fdi/score만 얻는다(ROI/게이팅 판단용). 2차가
     # 실제로 진행되면 1차의 전체 렌더링(원본 해상도 mask paste + contour, pano에서 실측 ~500ms,
@@ -1304,9 +1297,9 @@ def two_pass_predict(img, model, drawing_mode='polygon',
         return color1, mask1, inst1, False, crop_box
 
     crop_img = img[y0i:y1i, x0i:x1i]
-    _, content_box_full = resize_image(img, stride=64)
+    _, content_box_full = resize_image(img, stride=64, resize_hw=resize_hw)
     scale1 = (content_box_full[2] - content_box_full[0]) / w
-    _, content_box_crop = resize_image(crop_img, stride=64)
+    _, content_box_crop = resize_image(crop_img, stride=64, resize_hw=resize_hw)
     scale2 = (content_box_crop[2] - content_box_crop[0]) / crop_w
     if scale1 <= 0 or scale2 / scale1 < min_scale_gain:
         # crop해도 유효 해상도 이득이 충분하지 않음 (peri류) -> 2차 생략, 1-pass로 종료
@@ -1329,7 +1322,7 @@ def two_pass_predict(img, model, drawing_mode='polygon',
         with_source_concat=False, fdi_refinement=fdi_refinement,
         confidence_threshold=pass2_confidence_threshold,
         polygon_thickness=full_thickness, draw_labels=draw_labels,
-        label_font_scale=full_font_scale, pad_square=pad_square)
+        label_font_scale=full_font_scale, pad_square=pad_square, resize_hw=resize_hw)
 
     # crop-local 좌표 -> 원본 좌표로 평행이동 (각주: 2차 결과가 1차를 완전히 대체한다. 1차에서
     # 검출된 치아는 teeth_roi_box_center_aware 구성상 margin 포함 crop 안에 항상 들어있지만,
@@ -1397,8 +1390,8 @@ def predict_wrapper(img, model=None, drawing_mode='polygon',
     one-pass보다 우위이거나 트레이드오프 수준인 것을 export 기준으로 확인,
     `docs/todolist.md` 참고). peri류처럼 crop해도 유효 해상도 이득이 없으면(``min_scale_gain``)
     또는 crop이 거의 줄지 않으면(``roi_shrink_ratio``) 자동으로 1-pass로 끝난다.
-    export(torch.jit) 모델에는 적용하지 않는다 (고정 입력 크기라 가변 crop을 다시 letterbox할
-    수 없음).
+    export(torch.jit) 모델도 같은 two-pass를 쓴다 (1차/2차 모두 고정 입력 크기 ``EXPORT_FIX_SIZE``로 letterbox).
+    confidence_threshold는 two-pass에서 1차 threshold로 쓴다.
     """
     if model is None:
         model = init_and_get_model(export=False, use_ema=True)
@@ -1416,30 +1409,31 @@ def predict_wrapper(img, model=None, drawing_mode='polygon',
             'dtype': model_parameter.dtype,
         }
 
-    if two_pass:
-        if isinstance(model, torch.jit.ScriptModule):
-            print('[warning] two_pass is not supported for exported (torch.jit) models; '
-                  'falling back to one-pass.')
-        else:
-            color_image, mask_image, instance_result, used_two_pass, crop_box = two_pass_predict(
-                img, model, drawing_mode=drawing_mode, roi_margin=roi_margin,
-                roi_shrink_ratio=roi_shrink_ratio, min_scale_gain=min_scale_gain,
-                max_tooth_area_ratio=max_tooth_area_ratio,
-                convert_options=convert_options,
-                pass2_confidence_threshold=pass2_confidence_threshold,
-                draw_labels=draw_labels, label_font_scale=label_font_scale,
-                pad_square=pad_square,
-                overlap_probability_threshold=overlap_probability_threshold)
-            if return_instance_results:
-                if return_two_pass_info:
-                    return color_image, mask_image, instance_result, dict(
-                        used_two_pass=used_two_pass, crop_box=crop_box)
-                return color_image, mask_image, instance_result
-            return color_image, mask_image
+    is_export_model = isinstance(model, torch.jit.ScriptModule)
+    export_resize_hw = EXPORT_FIX_SIZE if is_export_model else None
 
-    if isinstance(model, torch.jit.ScriptModule):
+    if two_pass:
+        color_image, mask_image, instance_result, used_two_pass, crop_box = two_pass_predict(
+            img, model, drawing_mode=drawing_mode, roi_margin=roi_margin,
+            roi_shrink_ratio=roi_shrink_ratio, min_scale_gain=min_scale_gain,
+            max_tooth_area_ratio=max_tooth_area_ratio,
+            convert_options=convert_options,
+            **({} if confidence_threshold is None else dict(pass1_confidence_threshold=confidence_threshold)),
+            pass2_confidence_threshold=pass2_confidence_threshold,
+            draw_labels=draw_labels, label_font_scale=label_font_scale,
+            pad_square=pad_square,
+            overlap_probability_threshold=overlap_probability_threshold,
+            resize_hw=export_resize_hw)
+        if return_instance_results:
+            if return_two_pass_info:
+                return color_image, mask_image, instance_result, dict(
+                    used_two_pass=used_two_pass, crop_box=crop_box)
+            return color_image, mask_image, instance_result
+        return color_image, mask_image
+
+    if is_export_model:
         # export model
-        rsz_img, input_content_box = resize_image(img, stride=64, resize_hw=EXPORT_FIX_SIZE)
+        rsz_img, input_content_box = resize_image(img, stride=64, resize_hw=export_resize_hw)
     else:
         rsz_img, input_content_box = resize_image(img, stride=64, pad_square=pad_square)
     img2 = np.repeat(rsz_img[None], 3, axis=0) / 255.
